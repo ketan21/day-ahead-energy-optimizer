@@ -188,6 +188,41 @@ def test_solve_clamps_per_battery_soc_to_device_limits(tmp_path: Path) -> None:
     assert first.soc_pct >= 19.5
 
 
+def test_optimize_endpoint_accepts_per_battery_soc(client, auth_headers) -> None:
+    payload = Config.default().model_dump(mode="json")
+    payload["batteries"] = [
+        {
+            "name": "One",
+            "capacity_kwh": 7.2,
+            "max_charge_kw": 2.3,
+            "max_discharge_kw": 2.3,
+            "min_soc_pct": 10,
+        },
+        {
+            "name": "Two",
+            "capacity_kwh": 7.0,
+            "max_charge_kw": 2.3,
+            "max_discharge_kw": 2.3,
+            "min_soc_pct": 5,
+        },
+    ]
+    response = client.put("/api/v1/config", headers=auth_headers, json=payload)
+    assert response.status_code == 200, response.text
+
+    response = client.post(
+        "/api/v1/optimize",
+        headers=auth_headers,
+        json={"battery_socs_pct": {"One": 20.0, "Two": 55.0}},
+    )
+    assert response.status_code == 200, response.text
+    plan = response.json()["plan"]
+    interval = plan["intervals"][0]
+    assert [entry["name"] for entry in interval["batteries"]] == ["One", "Two"]
+
+    health = client.get("/api/v1/health").json()
+    assert health["last_battery_socs_pct"] == {"One": 20.0, "Two": 55.0}
+
+
 def test_planned_battery_powers_uses_breakdown() -> None:
     control = _integration_module("control")
     batteries = [
