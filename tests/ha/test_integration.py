@@ -487,3 +487,78 @@ async def test_optimize_service_passes_live_soc(hass, aioclient_mock) -> None:
     ]
     assert posts, "optimize service did not call the engine"
     assert posts[-1][2]["battery_soc_pct"] == 29
+
+
+@pytest.mark.asyncio
+async def test_hourly_prices_sensor_exposes_the_plan_curve(hass, aioclient_mock) -> None:
+    """Dashboards need the whole price curve, not just the current price."""
+    now = dt_util.now().replace(minute=0, second=0, microsecond=0)
+    plan = plan_payload()
+    plan["intervals"] = []
+    for index in range(3):
+        interval_start = now + timedelta(hours=index)
+        plan["intervals"].append(
+            {
+                "start": interval_start.isoformat(),
+                "end": (interval_start + timedelta(hours=1)).isoformat(),
+                "price_import_eur_kwh": 0.3 + index * 0.01,
+                "price_export_eur_kwh": 0.05,
+                "load_kwh": 0.1,
+                "pv_kwh": 0.0,
+                "battery_charge_kwh": 0.0,
+                "battery_discharge_kwh": 0.0,
+                "soc_pct": 50.0,
+                "ev_kwh": 0.0,
+                "boiler_kwh": 0.0,
+                "heat_pump_kwh": 0.0,
+                "machine_kwh": 0.0,
+                "grid_import_kwh": 0.2,
+                "grid_export_kwh": 0.0,
+                "cost_eur": 0.06,
+                "reason": "idle",
+                "explanation": "test",
+            }
+        )
+    plan["horizon_start"] = plan["intervals"][0]["start"]
+    plan["horizon_end"] = plan["intervals"][-1]["end"]
+
+    aioclient_mock.get(
+        f"{BASE}/api/v1/health",
+        json={
+            "status": "ok",
+            "version": "2.2.3",
+            "demo": True,
+            "auth_required": False,
+            "plan_available": True,
+            "config_hash": "b" * 64,
+        },
+    )
+    aioclient_mock.get(f"{BASE}/api/v1/config", json={"strategy": {}})
+    aioclient_mock.get(f"{BASE}/api/v1/plan/latest", json=plan)
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_URL: BASE, CONF_TOKEN: "test-token"},
+        unique_id="price-curve",
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    sensor_id = er.async_get(hass).async_get_entity_id(
+        "sensor", DOMAIN, f"{entry.entry_id}_hourly_prices"
+    )
+    assert sensor_id is not None
+    state = hass.states.get(sensor_id)
+    assert state is not None
+    assert float(state.state) == pytest.approx(0.3, abs=1e-6)
+
+    attributes = state.attributes
+    assert attributes["hours"] == 3
+    assert [item["price"] for item in attributes["raw_prices"]] == pytest.approx(
+        [0.3, 0.31, 0.32]
+    )
+    assert attributes["raw_prices"][0]["start"] == plan["intervals"][0]["start"]
+    assert attributes["markup"] == 0.0
+    assert attributes["min_price"] == pytest.approx(0.3)
+    assert attributes["max_price"] == pytest.approx(0.32)

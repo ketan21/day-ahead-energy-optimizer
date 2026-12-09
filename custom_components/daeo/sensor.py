@@ -90,6 +90,7 @@ async def async_setup_entry(
     async_add_entities(
         [
             *(DaeoSensor(coordinator, description) for description in SENSORS),
+            DaeoHourlyPricesSensor(coordinator),
             DaeoControlStatusSensor(coordinator, controller),
             DaeoBatterySetpointSensor(coordinator, controller),
         ]
@@ -156,6 +157,58 @@ class DaeoSensor(DaeoEntity, SensorEntity):
                 }
             )
         return attributes
+
+
+class DaeoHourlyPricesSensor(DaeoEntity, SensorEntity):
+    """The all-in import price curve the plan was solved against.
+
+    The core EnergyZero integration only exposes scalar prices, so nothing in
+    Home Assistant carried a timestamped hourly series for dashboards to chart.
+    The plan already holds one price per interval, so publish it here.
+    """
+
+    _attr_icon = "mdi:chart-bar"
+    _attr_native_unit_of_measurement = "EUR/kWh"
+
+    def __init__(self, coordinator: DaeoCoordinator) -> None:
+        super().__init__(coordinator, "hourly_prices", "Hourly prices")
+
+    @property
+    def native_value(self) -> float | None:
+        interval = current_interval(self.plan, dt_util.now())
+        if not interval:
+            return None
+        price = interval.get("price_import_eur_kwh")
+        return round(price, 5) if price is not None else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        plan = self.plan
+        if plan is None:
+            return {}
+        series = [
+            {
+                "start": interval.get("start"),
+                "end": interval.get("end"),
+                "price": interval.get("price_import_eur_kwh"),
+                "export_price": interval.get("price_export_eur_kwh"),
+            }
+            for interval in plan.get("intervals", [])
+            if interval.get("price_import_eur_kwh") is not None
+        ]
+        prices = [item["price"] for item in series]
+        return {
+            "raw_prices": series,
+            "prices": prices,
+            "hours": len(series),
+            "min_price": min(prices) if prices else None,
+            "max_price": max(prices) if prices else None,
+            # The values are already all-in; a dashboard should not add a markup.
+            "markup": 0.0,
+            "plan_id": plan.get("id"),
+            "horizon_start": plan.get("horizon_start"),
+            "horizon_end": plan.get("horizon_end"),
+        }
 
 
 class DaeoControlStatusSensor(DaeoEntity, SensorEntity):

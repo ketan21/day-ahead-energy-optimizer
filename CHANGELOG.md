@@ -3,6 +3,19 @@
 All notable changes to the rebuild are documented here. The legacy add-on changelog
 remains in [`dao/CHANGELOG.md`](dao/CHANGELOG.md) until the M4 cutover.
 
+## 2.2.3
+
+### Added
+
+- Integration sensor `sensor.<device>_day_ahead_energy_optimizer_hourly_prices`: the
+  all-in import price curve the plan was solved against. Its state is the current
+  interval's price and its `raw_prices` attribute holds one
+  `{start, end, price, export_price}` entry per plan interval, plus `prices`,
+  `hours`, `min_price`, `max_price` and `markup: 0.0` (the values are already
+  all-in). Home Assistant has no other timestamped price series — the core
+  EnergyZero integration only exposes scalars — so ApexCharts price cards had
+  nothing to plot.
+
 ## 2.2.2
 
 ### Added
