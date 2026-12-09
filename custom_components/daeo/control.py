@@ -36,6 +36,98 @@ def battery_power_w(interval: dict[str, Any], interval_minutes: int) -> float:
     return (charge - discharge) / hours * 1000
 
 
+def battery_weight_kw(battery: dict[str, Any], power_w: float) -> float:
+    """Headroom used to split a shared target across batteries."""
+    key = "max_charge_kw" if power_w >= 0 else "max_discharge_kw"
+    weight = float(battery.get(key) or battery.get("max_charge_kw") or 0.0)
+    if weight <= 0:
+        weight = float(battery.get("max_charge_kw") or 0.0)
+    return max(weight, 0.0)
+
+
+def planned_battery_powers(
+    interval: dict[str, Any] | None,
+    batteries: list[dict[str, Any]],
+    interval_minutes: int,
+) -> dict[str, float]:
+    """Signed AC power target per battery name for one plan interval.
+
+    Uses the engine's per-battery breakdown when it covers every battery.
+    Otherwise the interval's aggregate power is split in proportion to each
+    battery's maximum power, so the combined behaviour still matches the plan.
+    """
+    names = [str(battery.get("name") or "") for battery in batteries]
+    if interval is None or not names:
+        return {}
+    hours = max(interval_minutes / 60, 1e-6)
+    breakdown = interval.get("batteries") or []
+    by_name = {
+        str(entry.get("name")): entry
+        for entry in breakdown
+        if isinstance(entry, dict) and entry.get("name")
+    }
+    if len(by_name) >= len(names) and all(name in by_name for name in names):
+        return {
+            name: (
+                float(by_name[name].get("charge_kwh", 0.0))
+                - float(by_name[name].get("discharge_kwh", 0.0))
+            )
+            / hours
+            * 1000
+            for name in names
+        }
+
+    total = battery_power_w(interval, interval_minutes)
+    weights = {
+        name: battery_weight_kw(battery, total)
+        for name, battery in zip(names, batteries, strict=True)
+    }
+    weight_sum = sum(weights.values())
+    if weight_sum <= 0:
+        return {name: total / len(names) for name in names}
+    return {name: total * weights[name] / weight_sum for name in names}
+
+
+def scale_battery_powers(
+    powers: dict[str, float],
+    total_w: float,
+    batteries: list[dict[str, Any]],
+) -> dict[str, float]:
+    """Scale per-battery powers so they add up to ``total_w``."""
+    planned = sum(powers.values())
+    if not powers:
+        return {}
+    if abs(planned) > 1e-6:
+        factor = total_w / planned
+        return {name: power * factor for name, power in powers.items()}
+    if abs(total_w) < 1e-6:
+        return dict.fromkeys(powers, 0.0)
+    weights = {
+        str(battery.get("name") or ""): battery_weight_kw(battery, total_w)
+        for battery in batteries
+    }
+    weight_sum = sum(weights.values())
+    if weight_sum <= 0:
+        return {name: total_w / len(powers) for name in powers}
+    return {
+        name: total_w * weights.get(name, 0.0) / weight_sum for name in powers
+    }
+
+
+def clamp_battery_power(
+    power_w: float,
+    battery: dict[str, Any],
+) -> float:
+    """Clamp a battery setpoint to its own power limits."""
+    max_charge_w = float(battery.get("max_charge_kw", 0.0)) * 1000
+    max_discharge_w = float(battery.get("max_discharge_kw", 0.0)) * 1000
+    power = max(-max_discharge_w, min(max_charge_w, power_w))
+    minimum = float(battery.get("minimum_power_kw", 0.0)) * 1000
+    if minimum > 0 and abs(power) < minimum:
+        return 0.0
+    return power
+
+
 def setpoint_write_value(
     power_w: float,
     *,

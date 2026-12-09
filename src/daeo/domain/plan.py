@@ -28,6 +28,10 @@ class Interval(BaseModel):
     pv_kwh: float = Field(ge=0, description="Forecast PV production.")
     battery_charge_kwh: float = Field(ge=0, description="Energy charged into the battery.")
     battery_discharge_kwh: float = Field(ge=0, description="Energy discharged from the battery.")
+    batteries: list[BatteryInterval] = Field(
+        default_factory=list,
+        description="Per-battery dispatch; empty for plans that predate multi-battery support.",
+    )
     soc_pct: float = Field(ge=0, le=100, description="Battery state of charge at interval end.")
     ev_kwh: float = Field(ge=0, description="Energy delivered to electric vehicles.")
     boiler_kwh: float = Field(ge=0, description="Energy delivered to the boiler.")
@@ -50,6 +54,22 @@ class Interval(BaseModel):
         if self.battery_charge_kwh > 0 and self.battery_discharge_kwh > 0:
             raise ValueError("battery cannot charge and discharge in the same interval")
         return self
+
+
+class BatteryInterval(BaseModel):
+    """Per-battery dispatch for one interval.
+
+    The aggregate ``battery_charge_kwh``/``battery_discharge_kwh`` fields stay on
+    the interval for reporting and for clients that model a single battery. This
+    breakdown lets a controller drive every configured battery at its own share.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: str = Field(description="Battery name from the configuration.")
+    charge_kwh: float = Field(default=0.0, ge=0, description="AC energy charged.")
+    discharge_kwh: float = Field(default=0.0, ge=0, description="AC energy discharged.")
+    soc_pct: float = Field(default=0.0, ge=0, le=100, description="SOC at interval end.")
 
 
 class PlanSummary(BaseModel):

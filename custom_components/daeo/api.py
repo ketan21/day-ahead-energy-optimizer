@@ -80,10 +80,13 @@ class DaeoApi:
     async def async_optimize(
         self,
         battery_soc_pct: float | None = None,
+        battery_socs_pct: dict[str, float] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {}
         if battery_soc_pct is not None:
             payload["battery_soc_pct"] = battery_soc_pct
+        if battery_socs_pct:
+            payload["battery_socs_pct"] = battery_socs_pct
         return await self._request("POST", "/api/v1/optimize", payload=payload)
 
     async def async_set_strategy(self, objective: str) -> dict[str, Any]:

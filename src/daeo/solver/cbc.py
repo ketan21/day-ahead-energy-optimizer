@@ -28,7 +28,7 @@ from mip import BINARY, CBC, CONTINUOUS, Model, OptimizationStatus, minimize, xs
 
 from daeo.domain.enums import GridMode, Objective, PlanStatus
 from daeo.domain.inputs import FlexibleLoadInput, OptimizationInput
-from daeo.domain.plan import Interval, Plan, PlanSummary, SolverInfo
+from daeo.domain.plan import BatteryInterval, Interval, Plan, PlanSummary, SolverInfo
 from daeo.solver.base import SolverError
 from daeo.solver.reasons import REASON_EXPLANATIONS, pick_reason
 
@@ -635,6 +635,28 @@ class CbcSolver:
                 min_soc=min_soc,
                 max_soc=max_soc,
             )
+            per_battery = [
+                BatteryInterval(
+                    name=variables["battery"].name,
+                    charge_kwh=round(max(0.0, value(variables["ac_charge"][index])), 6),
+                    discharge_kwh=round(
+                        max(0.0, value(variables["ac_discharge"][index])), 6
+                    ),
+                    soc_pct=round(
+                        min(
+                            100.0,
+                            max(
+                                0.0,
+                                value(variables["soc"][index])
+                                / variables["battery"].capacity_kwh
+                                * 100,
+                            ),
+                        ),
+                        3,
+                    ),
+                )
+                for variables in battery_vars
+            ]
             intervals.append(
                 Interval(
                     start=price.start,
@@ -645,6 +667,7 @@ class CbcSolver:
                     pv_kwh=round(inputs.pv_kwh[index], 6),
                     battery_charge_kwh=round(charge, 6),
                     battery_discharge_kwh=round(discharge, 6),
+                    batteries=per_battery,
                     soc_pct=round(min(100.0, max(0.0, soc_pct)), 3),
                     ev_kwh=round(ev_kwh, 6),
                     boiler_kwh=round(boiler_kwh, 6),

@@ -3,6 +3,32 @@
 All notable changes to the rebuild are documented here. The legacy add-on changelog
 remains in [`dao/CHANGELOG.md`](dao/CHANGELOG.md) until the M4 cutover.
 
+## 2.2.2
+
+### Added
+
+- Multi-battery support end to end:
+  - every plan interval now carries a per-battery breakdown
+    (`Interval.batteries`: name, AC charge/discharge, SOC), so a plan shows what
+    each battery does instead of only the fleet total,
+  - `POST /api/v1/optimize` accepts `battery_socs_pct` (live SOC per battery
+    name) and `_solve` injects one SOC per battery, clamped to that battery's own
+    limits; `battery_soc_pct` still applies to the first battery,
+  - `GET /api/v1/health` reports `last_battery_socs_pct` next to
+    `last_battery_soc_pct`,
+  - the integration control loop drives **every** enabled battery: it reads each
+    battery's SOC, writes each setpoint, verifies each write and falls back per
+    battery; grid correction is computed for the fleet and split across batteries
+    in proportion to the plan (or to their power limits when the plan has no
+    breakdown),
+  - `plan_expected_soc` uses the per-battery breakdown so SOC mismatch detection
+    works per battery rather than on the fleet average.
+
+### Fixed
+
+- A second configured battery was planned at the default 50% SOC because only
+  the first battery received the live SOC, and it was never written to.
+
 ## Unreleased — rebuild M0
 
 ### Added

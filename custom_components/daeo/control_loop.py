@@ -18,10 +18,13 @@ from homeassistant.util import dt as dt_util
 from .const import DOMAIN
 from .control import (
     ControlDecision,
+    clamp_battery_power,
     clamp_power_for_soc,
     decide_control,
     desired_mode,
     grid_corrected_power,
+    planned_battery_powers,
+    scale_battery_powers,
     setpoint_write_value,
 )
 from .coordinator import DaeoCoordinator
@@ -120,10 +123,21 @@ class BatteryController:
             except Exception:  # noqa: BLE001 - listener may be removed
                 _LOGGER.debug("Control listener failed", exc_info=True)
 
-    def _battery(self) -> dict[str, Any] | None:
+    def _batteries(self) -> list[dict[str, Any]]:
+        """Every enabled battery that has a controllable setpoint."""
         if not self.coordinator.data:
-            return None
+            return []
         batteries = self.coordinator.data.config.get("batteries") or []
+        return [
+            battery
+            for battery in batteries
+            if isinstance(battery, dict)
+            and battery.get("setpoint_entity")
+            and battery.get("enabled", True)
+        ]
+
+    def _battery(self) -> dict[str, Any] | None:
+        batteries = self._batteries()
         return batteries[0] if batteries else None
 
     def _live_soc_pct(self, battery: dict[str, Any] | None) -> float | None:
@@ -141,19 +155,32 @@ class BatteryController:
         except ValueError as error:
             raise ControlError(f"SOC entity {soc_entity} is not numeric") from error
 
+    def _live_socs_pct(self, batteries: list[dict[str, Any]]) -> dict[str, float]:
+        """Live SOC for every battery that exposes a SOC entity."""
+        socs: dict[str, float] = {}
+        for battery in batteries:
+            if not battery.get("soc_entity"):
+                continue
+            soc = self._live_soc_pct(battery)
+            if soc is not None:
+                socs[str(battery.get("name") or "")] = soc
+        return socs
+
     def _zero_grid_adjustment(
         self,
         base_power_w: float,
         interval: dict[str, Any] | None,
-        battery: dict[str, Any],
+        batteries: list[dict[str, Any]],
     ) -> float | None:
         """Return a setpoint corrected to the interval's planned grid target.
 
         The plan's own grid target is used, so self-consumption intervals target
         zero while arbitrage intervals follow their planned import/export. A
         battery explicitly marked idle (no charge/discharge) is never corrected.
+        Limits are summed across the configured batteries: the correction is an
+        aggregate for the whole fleet and is split further down.
         """
-        if not interval:
+        if not interval or not batteries:
             return None
         if (
             float(interval.get("battery_charge_kwh", 0.0)) <= 1e-6
@@ -188,28 +215,42 @@ class BatteryController:
             base_power_w,
             grid_w,
             target_w,
-            max_charge_w=float(battery.get("max_charge_kw", 0.0)) * 1000,
-            max_discharge_w=float(battery.get("max_discharge_kw", 0.0)) * 1000,
+            max_charge_w=sum(
+                float(battery.get("max_charge_kw", 0.0)) * 1000
+                for battery in batteries
+            ),
+            max_discharge_w=sum(
+                float(battery.get("max_discharge_kw", 0.0)) * 1000
+                for battery in batteries
+            ),
             deadband_w=float(grid.get("zero_grid_deadband_w", 30.0)),
             max_step_w=float(grid.get("zero_grid_max_step_w", 1000.0)),
             last_power_w=self._last_power_w,
-            minimum_power_w=float(battery.get("minimum_power_kw", 0.0)) * 1000,
+            minimum_power_w=sum(
+                float(battery.get("minimum_power_kw", 0.0)) * 1000
+                for battery in batteries
+            ),
         )
 
     def _plan_soc_mismatch(
         self,
         plan: dict[str, Any] | None,
-        battery: dict[str, Any] | None,
+        batteries: list[dict[str, Any]],
         now: datetime,
     ) -> bool:
-        """True when the actual SOC no longer matches the plan's SOC trajectory."""
-        if not plan or not battery or not battery.get("soc_entity"):
+        """True when any battery's SOC no longer matches the plan's trajectory."""
+        if not plan or not batteries:
             return False
-        actual = self._live_soc_pct(battery)
-        expected = plan_expected_soc(plan, battery, now)
-        if actual is None or expected is None:
-            return False
-        return abs(actual - expected) > 5.0
+        for battery in batteries:
+            if not battery.get("soc_entity"):
+                continue
+            actual = self._live_soc_pct(battery)
+            expected = plan_expected_soc(plan, battery, now)
+            if actual is None or expected is None:
+                continue
+            if abs(actual - expected) > 5.0:
+                return True
+        return False
 
     def _audit_add(
         self,
@@ -218,6 +259,7 @@ class BatteryController:
         reason: str,
         power_w: float | None,
         mode: str | None,
+        batteries: list[dict[str, Any]] | None = None,
     ) -> None:
         now = dt_util.now()
         plan = self.coordinator.data.plan if self.coordinator.data else None
@@ -234,6 +276,8 @@ class BatteryController:
                 else None
             ),
         }
+        if batteries:
+            entry["batteries"] = batteries
         self._audit.append(entry)
         del self._audit[:-50]
         self.hass.bus.async_fire(f"{DOMAIN}_control_{action}", entry)
@@ -248,8 +292,8 @@ class BatteryController:
                 await self._fallback("disarmed")
             else:
                 self._fallback_applied = False
-                self._force_refresh = bool(
-                    self._battery() and self._battery().get("soc_entity")
+                self._force_refresh = any(
+                    battery.get("soc_entity") for battery in self._batteries()
                 )
                 self._status = "waiting"
                 self._notify()
@@ -272,15 +316,15 @@ class BatteryController:
 
         data = self.coordinator.data
         plan = data.plan
-        battery = self._battery()
-        if battery is None or not battery.get("setpoint_entity"):
+        batteries = self._batteries()
+        if not batteries:
             self._status = "not_configured"
             self._notify()
             return
 
         now = dt_util.now()
         try:
-            if self._plan_soc_mismatch(plan, battery, now):
+            if self._plan_soc_mismatch(plan, batteries, now):
                 self._force_refresh = True
         except ControlError as error:
             self._last_error = str(error)
@@ -335,7 +379,7 @@ class BatteryController:
                     else 0.0
                 )
                 adjusted = self._zero_grid_adjustment(
-                    correction_base, interval, battery
+                    correction_base, interval, batteries
                 )
             except ControlError as error:
                 self._last_error = str(error)
@@ -349,17 +393,21 @@ class BatteryController:
         if decision.action == "apply":
             await self._apply(
                 decision,
-                battery,
+                batteries,
+                interval=interval,
                 power_w=adjusted if adjusted is not None else decision.power_w,
                 plan_power_w=decision.power_w,
+                interval_minutes=minutes,
             )
         elif decision.action == "none" and adjusted is not None:
             await self._apply(
                 decision,
-                battery,
+                batteries,
+                interval=interval,
                 power_w=adjusted,
                 plan_power_w=decision.power_w,
                 record_plan=False,
+                interval_minutes=minutes,
             )
         elif decision.action == "fallback":
             if (
@@ -378,10 +426,16 @@ class BatteryController:
         if self._last_refresh and now - self._last_refresh < REFRESH_THROTTLE:
             return True
         self._last_refresh = now
-        battery = self._battery()
+        batteries = self._batteries()
         try:
-            soc_pct = self._live_soc_pct(battery)
-            await self.coordinator.api.async_optimize(battery_soc_pct=soc_pct)
+            socs = self._live_socs_pct(batteries)
+            primary = None
+            if batteries:
+                primary = socs.get(str(batteries[0].get("name") or ""))
+            await self.coordinator.api.async_optimize(
+                battery_soc_pct=primary,
+                battery_socs_pct=socs or None,
+            )
             await self.coordinator.async_request_refresh()
             self._last_error = None
             return True
@@ -426,47 +480,81 @@ class BatteryController:
     async def _apply(
         self,
         decision: ControlDecision,
-        battery: dict[str, Any],
+        batteries: list[dict[str, Any]],
         *,
+        interval: dict[str, Any] | None = None,
         power_w: float | None = None,
         plan_power_w: float | None = None,
         record_plan: bool = True,
+        interval_minutes: int = 15,
     ) -> None:
-        if power_w is not None and abs(power_w - decision.power_w) > 1e-6:
-            decision = ControlDecision(
+        """Write the interval's setpoint to every configured battery."""
+        aggregate = decision.power_w if power_w is None else power_w
+        correction_reason = decision.reason
+        if abs(aggregate - decision.power_w) > 1e-6:
+            correction_reason = "zero_grid"
+        targets = planned_battery_powers(interval, batteries, interval_minutes)
+        scaled = scale_battery_powers(targets, aggregate, batteries)
+
+        written: list[dict[str, Any]] = []
+        failures: list[str] = []
+        for battery in batteries:
+            name = str(battery.get("name") or battery.get("setpoint_entity") or "")
+            power = clamp_battery_power(scaled.get(name, 0.0), battery)
+            reason = correction_reason
+            if abs(power - aggregate) > 1e-6:
+                reason = (
+                    "split" if correction_reason in ("plan", "zero_grid") else reason
+                )
+            battery_decision = ControlDecision(
                 action="apply",
-                power_w=power_w,
-                mode=desired_mode(battery, power_w),
-                reason="zero_grid",
+                power_w=power,
+                mode=desired_mode(battery, power),
+                reason=reason,
                 interval_start=decision.interval_start,
             )
-        try:
-            decision = self._apply_soc_guard(decision, battery)
-            await self._write_and_verify(decision, battery)
-        except Exception as error:  # noqa: BLE001 - convert any write failure
-            self._last_error = str(error)
+            try:
+                battery_decision = self._apply_soc_guard(battery_decision, battery)
+                await self._write_and_verify(battery_decision, battery)
+            except Exception as error:  # noqa: BLE001 - one battery must not stop others
+                failures.append(f"{name}: {error}")
+                _LOGGER.error("Battery control failed for %s: %s", name, error)
+                continue
+            written.append(
+                {
+                    "name": name,
+                    "power_w": round(battery_decision.power_w, 1),
+                    "mode": battery_decision.mode,
+                    "reason": battery_decision.reason,
+                }
+            )
+
+        if not written:
+            self._last_error = "; ".join(failures) or "no battery accepted the setpoint"
             self._status = "error"
             self._audit_add(
                 "failed",
-                reason=str(error),
-                power_w=decision.power_w,
-                mode=decision.mode,
+                reason=self._last_error,
+                power_w=aggregate,
+                mode=None,
             )
-            _LOGGER.error("Battery control failed: %s", error)
+            _LOGGER.error("Battery control failed: %s", self._last_error)
             self._armed = False
             await self._fallback("write_failed")
             self._notify()
             return
 
+        self._last_error = "; ".join(failures) if failures else None
         self._last_interval_start = decision.interval_start
-        self._last_power_w = round(decision.power_w, 1)
+        self._last_power_w = round(
+            sum(float(entry["power_w"]) for entry in written), 1
+        )
         if record_plan:
             self._last_plan_power_w = (
                 decision.power_w if plan_power_w is None else plan_power_w
             )
-        self._last_mode = decision.mode
+        self._last_mode = written[0]["mode"] if len(written) == 1 else None
         self._last_apply = dt_util.now()
-        self._last_error = None
         self._fallback_applied = False
         self._status = "applied"
         self._audit_add(
@@ -474,6 +562,7 @@ class BatteryController:
             reason=decision.reason,
             power_w=self._last_power_w,
             mode=self._last_mode,
+            batteries=written,
         )
         self._notify()
 
@@ -652,8 +741,9 @@ class BatteryController:
         self._last_power_w = 0.0
         self._last_plan_power_w = None
         self._last_mode = None
-        battery = self._battery()
-        if battery is not None and battery.get("setpoint_entity"):
+        for battery in self._batteries():
+            if not battery.get("setpoint_entity"):
+                continue
             try:
                 await self._set_power(battery.get("setpoint_entity"), 0)
                 if battery.get("mode_entity") and battery.get("mode_idle"):
@@ -670,7 +760,11 @@ class BatteryController:
                 if battery.get("control_switch_entity"):
                     await self._set_switch(battery["control_switch_entity"], False)
             except Exception as error:  # noqa: BLE001 - fallback must not raise
-                _LOGGER.warning("Battery fallback failed: %s", error)
+                _LOGGER.warning(
+                    "Battery fallback failed for %s: %s",
+                    battery.get("name"),
+                    error,
+                )
                 self._last_error = str(error)
         self._status = f"fallback:{reason}"
         self._audit_add("fallback", reason=reason, power_w=0, mode=None)

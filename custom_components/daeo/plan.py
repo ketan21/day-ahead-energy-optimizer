@@ -60,22 +60,40 @@ def plan_expected_soc(
     discharge_eff = efficiency * float(battery.get("bat_to_dc_efficiency", 1.0))
     if charge_eff <= 0 or discharge_eff <= 0:
         return None
+    name = str(battery.get("name") or "")
+
+    def _parts(interval: dict[str, Any]) -> tuple[float, float, float]:
+        """Charge, discharge, end SOC for this battery (breakdown or aggregate)."""
+        for entry in interval.get("batteries") or []:
+            if not isinstance(entry, dict) or name in ("", "None"):
+                continue
+            if str(entry.get("name")) == name:
+                return (
+                    float(entry.get("charge_kwh", 0.0)),
+                    float(entry.get("discharge_kwh", 0.0)),
+                    float(entry.get("soc_pct", 0.0)),
+                )
+        return (
+            float(interval.get("battery_charge_kwh", 0.0)),
+            float(interval.get("battery_discharge_kwh", 0.0)),
+            float(interval.get("soc_pct", 0.0)),
+        )
+
     first = intervals[0]
-    initial = float(first.get("soc_pct", 0.0)) - (
-        float(first.get("battery_charge_kwh", 0.0)) * charge_eff
-        - float(first.get("battery_discharge_kwh", 0.0)) / discharge_eff
+    first_charge, first_discharge, first_soc = _parts(first)
+    initial = first_soc - (
+        first_charge * charge_eff - first_discharge / discharge_eff
     ) / capacity * 100
     for index, interval in enumerate(intervals):
         start = parse_datetime(interval["start"])
         end = parse_datetime(interval["end"])
         if not (start <= now < end):
             continue
-        start_soc = (
-            initial
-            if index == 0
-            else float(intervals[index - 1].get("soc_pct", initial))
-        )
-        end_soc = float(interval.get("soc_pct", start_soc))
+        if index == 0:
+            start_soc = initial
+        else:
+            start_soc = _parts(intervals[index - 1])[2]
+        end_soc = _parts(interval)[2]
         fraction = (now - start).total_seconds() / (end - start).total_seconds()
         fraction = min(1.0, max(0.0, fraction))
         return start_soc + (end_soc - start_soc) * fraction

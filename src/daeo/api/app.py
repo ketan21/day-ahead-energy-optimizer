@@ -50,6 +50,10 @@ class OptimizeRequest(BaseModel):
 
     dry_run: bool = False
     battery_soc_pct: float | None = Field(default=None, ge=0, le=100)
+    battery_socs_pct: dict[str, float] | None = Field(
+        default=None,
+        description="Live SOC per configured battery name; overrides battery_soc_pct.",
+    )
 
 
 def _now(config: Config) -> datetime:
@@ -71,6 +75,7 @@ def _solve(
     pv_provider: ForecastSolarProvider | None = None,
     load_profile: LoadProfileSet | None = None,
     battery_soc_pct: float | None = None,
+    battery_socs_pct: dict[str, float] | None = None,
 ) -> Plan:
     now = now or _now(config)
     minutes = config.strategy.interval.minutes
@@ -164,14 +169,23 @@ def _solve(
         load_kwh=load_kwh,
         sources=sources,
     )
-    if battery_soc_pct is not None and inputs.batteries:
-        batteries = list(inputs.batteries)
-        first = batteries[0]
-        clamped = min(
-            max(battery_soc_pct, first.min_soc_pct),
-            first.max_soc_pct,
-        )
-        batteries[0] = first.model_copy(update={"initial_soc_pct": clamped})
+    if inputs.batteries and (
+        battery_socs_pct is not None or battery_soc_pct is not None
+    ):
+        per_battery = battery_socs_pct or {}
+        batteries = []
+        for index, battery in enumerate(inputs.batteries):
+            soc = per_battery.get(battery.name)
+            if soc is None and index == 0:
+                soc = battery_soc_pct
+            if soc is None:
+                batteries.append(battery)
+                continue
+            clamped = min(
+                max(float(soc), battery.min_soc_pct),
+                battery.max_soc_pct,
+            )
+            batteries.append(battery.model_copy(update={"initial_soc_pct": clamped}))
         inputs = inputs.model_copy(update={"batteries": batteries})
     plan = solver.solve(inputs)
     store.save_plan(plan)
@@ -295,6 +309,7 @@ def create_app(
         app.state.load_profile = load_profile
         app.state.plan = plan
         app.state.last_battery_soc_pct = None
+        app.state.last_battery_socs_pct = None
         yield
 
     app = FastAPI(
@@ -361,6 +376,9 @@ def create_app(
             "load_source": app_state.config.load.source.value,
             "last_battery_soc_pct": getattr(
                 app_state, "last_battery_soc_pct", None
+            ),
+            "last_battery_socs_pct": getattr(
+                app_state, "last_battery_socs_pct", None
             ),
         }
 
@@ -448,6 +466,9 @@ def create_app(
             pv_provider=request.app.state.pv_provider,
             load_profile=load_profile,
             battery_soc_pct=request.app.state.last_battery_soc_pct,
+            battery_socs_pct=getattr(
+                request.app.state, "last_battery_socs_pct", None
+            ),
         )
         request.app.state.plan = plan
         response = {
@@ -504,10 +525,15 @@ def create_app(
         store: SqliteStore = app_state.store
         run_id = store.start_run("optimize")
         soc_pct = payload.battery_soc_pct if payload is not None else None
+        socs_pct = payload.battery_socs_pct if payload is not None else None
         if soc_pct is not None:
             app_state.last_battery_soc_pct = soc_pct
         else:
             soc_pct = app_state.last_battery_soc_pct
+        if socs_pct:
+            app_state.last_battery_socs_pct = socs_pct
+        else:
+            socs_pct = getattr(app_state, "last_battery_socs_pct", None)
         try:
             plan = _solve(
                 store,
@@ -518,6 +544,7 @@ def create_app(
                 pv_provider=app_state.pv_provider,
                 load_profile=app_state.load_profile,
                 battery_soc_pct=soc_pct,
+                battery_socs_pct=socs_pct,
             )
         except (ProviderError, SolverError) as error:
             store.finish_run(run_id, RunStatus.FAILED, error=str(error))
@@ -621,6 +648,7 @@ def create_app(
             pv_provider=app_state.pv_provider,
             load_profile=profile,
             battery_soc_pct=app_state.last_battery_soc_pct,
+            battery_socs_pct=getattr(app_state, "last_battery_socs_pct", None),
         )
         app_state.plan = plan
         return {"profile": profile.to_dict(), "plan_id": plan.id}
