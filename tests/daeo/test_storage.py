@@ -13,7 +13,9 @@ from daeo.storage.sqlite import SqliteStore
 
 def _plan():
     config = Config.default()
-    now = datetime(2026, 10, 25, 12, 0, tzinfo=ZoneInfo("Europe/Amsterdam"))
+    # Anchor on the wall clock: the prune test asserts that a *recent* plan
+    # survives retention, which a hardcoded date breaks once it ages out.
+    now = datetime.now(ZoneInfo("Europe/Amsterdam")).replace(second=0, microsecond=0)
     return DemoSolver().solve(build_inputs(config, now=now, config_hash="a" * 64))
 
 
