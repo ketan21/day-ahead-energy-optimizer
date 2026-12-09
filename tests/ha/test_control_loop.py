@@ -95,15 +95,27 @@ def plan_payload(
 class FakeApi:
     def __init__(self) -> None:
         self.soc_values: list[float | None] = []
+        self.soc_maps: list[dict[str, float] | None] = []
 
-    async def async_optimize(self, battery_soc_pct: float | None = None) -> dict:
+    async def async_optimize(
+        self,
+        battery_soc_pct: float | None = None,
+        battery_socs_pct: dict[str, float] | None = None,
+    ) -> dict:
         self.soc_values.append(battery_soc_pct)
+        self.soc_maps.append(battery_socs_pct)
         return {}
 
 
 class FakeCoordinator:
-    def __init__(self, plan: dict, live_plan: dict, grid: dict | None = None) -> None:
-        config = {"batteries": [battery_config()]}
+    def __init__(
+        self,
+        plan: dict,
+        live_plan: dict,
+        grid: dict | None = None,
+        batteries: list[dict] | None = None,
+    ) -> None:
+        config = {"batteries": batteries or [battery_config()]}
         if grid:
             config["grid"] = grid
         self.data = SimpleNamespace(
@@ -289,3 +301,59 @@ async def test_grid_correction_skips_explicitly_idle_battery(hass) -> None:
 
     assert controller.last_power_w == 0.0
     assert hass.states.get("input_number.battery_setpoint").state in ("0", "0.0")
+
+
+def two_battery_config() -> list[dict]:
+    first = battery_config()
+    first["name"] = "One"
+    second = battery_config()
+    second.update(
+        {
+            "name": "Two",
+            "max_charge_kw": 2.3,
+            "max_discharge_kw": 2.3,
+            "soc_entity": "sensor.battery_two_soc",
+            "setpoint_entity": "input_number.battery_two_setpoint",
+            "mode_entity": "input_select.battery_two_mode",
+        }
+    )
+    return [first, second]
+
+
+@pytest.mark.asyncio
+async def test_control_writes_every_configured_battery(hass) -> None:
+    """Both batteries get their own share of the planned interval."""
+    now = dt_util.now()
+    plan = plan_payload(27.0, now=now)
+    plan["intervals"][0]["batteries"] = [
+        {"name": "One", "charge_kwh": 0.0, "discharge_kwh": 0.10, "soc_pct": 27.0},
+        {"name": "Two", "charge_kwh": 0.0, "discharge_kwh": 0.043, "soc_pct": 55.0},
+    ]
+    coordinator = FakeCoordinator(plan, plan, batteries=two_battery_config())
+
+    hass.states.async_set("sensor.battery_soc", "29")
+    hass.states.async_set("sensor.battery_two_soc", "57")
+    hass.states.async_set("input_number.battery_setpoint", "0")
+    hass.states.async_set("input_number.battery_two_setpoint", "0")
+    hass.states.async_set("input_select.battery_mode", "idle")
+    hass.states.async_set("input_select.battery_two_mode", "idle")
+
+    async def set_value(call: ServiceCall) -> None:
+        hass.states.async_set(call.data["entity_id"], str(call.data["value"]))
+
+    async def select_option(call: ServiceCall) -> None:
+        hass.states.async_set(call.data["entity_id"], call.data["option"])
+
+    hass.services.async_register("input_number", "set_value", set_value)
+    hass.services.async_register("input_select", "select_option", select_option)
+
+    controller = BatteryController(hass, None, coordinator)
+    await controller.async_set_armed(True)
+
+    assert controller.status == "applied"
+    assert hass.states.get("input_number.battery_setpoint").state == "-400.0"
+    assert hass.states.get("input_number.battery_two_setpoint").state == "-172.0"
+    assert hass.states.get("input_select.battery_two_mode").state == "discharge"
+    assert controller.last_power_w == -572.0
+    # Both live SOCs travel to the engine, not just the first battery's.
+    assert coordinator.api.soc_maps[-1] == {"One": 29.0, "Two": 57.0}

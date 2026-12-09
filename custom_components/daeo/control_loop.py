@@ -494,6 +494,11 @@ class BatteryController:
         if abs(aggregate - decision.power_w) > 1e-6:
             correction_reason = "zero_grid"
         targets = planned_battery_powers(interval, batteries, interval_minutes)
+        if not targets:
+            targets = {
+                str(battery.get("name") or battery.get("setpoint_entity") or ""): 0.0
+                for battery in batteries
+            }
         scaled = scale_battery_powers(targets, aggregate, batteries)
 
         written: list[dict[str, Any]] = []

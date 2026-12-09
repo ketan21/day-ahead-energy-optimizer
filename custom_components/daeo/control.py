@@ -118,11 +118,19 @@ def clamp_battery_power(
     power_w: float,
     battery: dict[str, Any],
 ) -> float:
-    """Clamp a battery setpoint to its own power limits."""
-    max_charge_w = float(battery.get("max_charge_kw", 0.0)) * 1000
-    max_discharge_w = float(battery.get("max_discharge_kw", 0.0)) * 1000
-    power = max(-max_discharge_w, min(max_charge_w, power_w))
-    minimum = float(battery.get("minimum_power_kw", 0.0)) * 1000
+    """Clamp a battery setpoint to its own power limits.
+
+    A battery without a configured limit is left unclamped rather than pinned to
+    zero, so minimal configurations keep working.
+    """
+    max_charge_w = float(battery.get("max_charge_kw") or 0.0) * 1000
+    max_discharge_w = float(battery.get("max_discharge_kw") or 0.0) * 1000
+    power = power_w
+    if max_charge_w > 0:
+        power = min(max_charge_w, power)
+    if max_discharge_w > 0:
+        power = max(-max_discharge_w, power)
+    minimum = float(battery.get("minimum_power_kw") or 0.0) * 1000
     if minimum > 0 and abs(power) < minimum:
         return 0.0
     return power
