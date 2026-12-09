@@ -36,3 +36,5 @@ dao/webserver/app/static/build
 dist/
 build/
 .venv-ha/
+.venv-ha*/
+.venv*/
