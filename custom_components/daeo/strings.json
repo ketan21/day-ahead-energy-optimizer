@@ -17,5 +17,15 @@
     "abort": {
       "already_configured": "This engine is already configured."
     }
+  },
+  "issues": {
+    "control_disarmed": {
+      "title": "Battery control was disarmed automatically",
+      "description": "Day Ahead Energy Optimizer stopped driving the batteries itself ({reason}). The batteries are back on their own mode. Check the engine and re-arm the control switch once the cause is gone."
+    },
+    "refresh_failed": {
+      "title": "Plan refresh is failing",
+      "description": "The engine could not produce a new plan ({error}). Control keeps running on the last plan until it stops covering the current interval or gets older than the configured limit, then it disarms."
+    }
   }
 }

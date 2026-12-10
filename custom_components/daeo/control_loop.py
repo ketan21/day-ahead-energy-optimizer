@@ -13,9 +13,17 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN
+from .const import (
+    DEFAULT_MAX_PLAN_AGE_MINUTES,
+    DEFAULT_REFRESH_RETRY,
+    DEFAULT_SOC_MISMATCH_PCT,
+    DOMAIN,
+    ISSUE_CONTROL_DISARMED,
+    ISSUE_REFRESH_FAILED,
+)
 from .control import (
     ControlDecision,
     clamp_battery_power,
@@ -68,6 +76,7 @@ class BatteryController:
         self._last_error: str | None = None
         self._last_refresh: datetime | None = None
         self._force_refresh = False
+        self._mismatch_forced_for: datetime | None = None
         self._fallback_applied = False
         self._last_fallback_reason: str | None = None
         self._audit: list[dict[str, Any]] = []
@@ -122,6 +131,48 @@ class BatteryController:
                 listener()
             except Exception:  # noqa: BLE001 - listener may be removed
                 _LOGGER.debug("Control listener failed", exc_info=True)
+
+    def _report_disarmed(self, reason: str) -> None:
+        """Raise a repair issue when control disarms itself, so it is not silent."""
+        try:
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                ISSUE_CONTROL_DISARMED,
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key=ISSUE_CONTROL_DISARMED,
+                translation_placeholders={"reason": reason},
+            )
+        except Exception:  # noqa: BLE001 - never let reporting break control
+            _LOGGER.debug("Could not raise the disarm repair issue", exc_info=True)
+
+    def _clear_disarmed(self) -> None:
+        try:
+            ir.async_delete_issue(self.hass, DOMAIN, ISSUE_CONTROL_DISARMED)
+        except Exception:  # noqa: BLE001 - ignore a missing issue
+            _LOGGER.debug("Could not clear the disarm repair issue", exc_info=True)
+
+    def _report_refresh_failed(self, error: str | None) -> None:
+        """Surface a failed plan refresh without stopping control."""
+        try:
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                ISSUE_REFRESH_FAILED,
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key=ISSUE_REFRESH_FAILED,
+                translation_placeholders={"error": str(error or "unknown")[:200]},
+            )
+        except Exception:  # noqa: BLE001 - never let reporting break control
+            _LOGGER.debug("Could not raise the refresh repair issue", exc_info=True)
+
+    def _clear_refresh_failed(self) -> None:
+        try:
+            ir.async_delete_issue(self.hass, DOMAIN, ISSUE_REFRESH_FAILED)
+        except Exception:  # noqa: BLE001 - ignore a missing issue
+            _LOGGER.debug("Could not clear the refresh repair issue", exc_info=True)
 
     def _batteries(self) -> list[dict[str, Any]]:
         """Every enabled battery that has a controllable setpoint."""
@@ -232,11 +283,45 @@ class BatteryController:
             ),
         )
 
+    def _control_settings(self) -> dict[str, float]:
+        """Resilience knobs, overridable from the engine's config."""
+        config = self.coordinator.data.config if self.coordinator.data else {}
+        control = (config or {}).get("control") or {}
+
+        def number(key: str, default: float) -> float:
+            try:
+                return float(control.get(key, default))
+            except (TypeError, ValueError):
+                return default
+
+        return {
+            "max_plan_age_minutes": number(
+                "max_plan_age_minutes", DEFAULT_MAX_PLAN_AGE_MINUTES
+            ),
+            "soc_mismatch_pct": number("soc_mismatch_pct", DEFAULT_SOC_MISMATCH_PCT),
+            "refresh_retry_seconds": number(
+                "refresh_retry_seconds", DEFAULT_REFRESH_RETRY.total_seconds()
+            ),
+        }
+
+    def _plan_usable(
+        self,
+        plan: dict[str, Any] | None,
+        now: datetime,
+        max_age_minutes: float,
+    ) -> bool:
+        """True while the current plan can still drive the batteries."""
+        if not plan or current_interval(plan, now) is None:
+            return False
+        age = plan_age_seconds(plan, now)
+        return age is not None and age <= max_age_minutes * 60
+
     def _plan_soc_mismatch(
         self,
         plan: dict[str, Any] | None,
         batteries: list[dict[str, Any]],
         now: datetime,
+        threshold_pct: float = DEFAULT_SOC_MISMATCH_PCT,
     ) -> bool:
         """True when any battery's SOC no longer matches the plan's trajectory."""
         if not plan or not batteries:
@@ -248,7 +333,7 @@ class BatteryController:
             expected = plan_expected_soc(plan, battery, now)
             if actual is None or expected is None:
                 continue
-            if abs(actual - expected) > 5.0:
+            if abs(actual - expected) > threshold_pct:
                 return True
         return False
 
@@ -290,6 +375,7 @@ class BatteryController:
             self._last_fallback_reason = None
             if not armed:
                 await self._fallback("disarmed")
+                self._clear_disarmed()
             else:
                 self._fallback_applied = False
                 self._force_refresh = any(
@@ -323,15 +409,25 @@ class BatteryController:
             return
 
         now = dt_util.now()
+        settings = self._control_settings()
         try:
-            if self._plan_soc_mismatch(plan, batteries, now):
-                self._force_refresh = True
+            if self._plan_soc_mismatch(
+                plan, batteries, now, settings["soc_mismatch_pct"]
+            ):
+                # One forced re-solve per interval: a discharge hour drifts past the
+                # threshold routinely, and every forced refresh is a chance to hit a
+                # provider hiccup.
+                interval_key = (current_interval(plan, now) or {}).get("start")
+                if interval_key != self._mismatch_forced_for:
+                    self._mismatch_forced_for = interval_key
+                    self._force_refresh = True
         except ControlError as error:
             self._last_error = str(error)
             self._status = "error"
             _LOGGER.error("Battery SOC check failed: %s", error)
             await self._fallback("soc_unavailable")
             self._armed = False
+            self._report_disarmed("soc_unavailable")
             self._notify()
             return
 
@@ -353,10 +449,26 @@ class BatteryController:
             data = self.coordinator.data
             plan = data.plan if data else None
             if not refreshed:
-                await self._fallback("refresh_failed")
-                self._armed = False
-                self._notify()
-                return
+                if self._plan_usable(plan, now, settings["max_plan_age_minutes"]):
+                    # The refresh failed but the plan we already have still covers
+                    # now: keep driving the batteries instead of disarming.
+                    self._last_refresh = now - REFRESH_THROTTLE + timedelta(
+                        seconds=settings["refresh_retry_seconds"]
+                    )
+                    _LOGGER.warning(
+                        "Plan refresh failed (%s); continuing on plan %s until %s",
+                        self._last_error,
+                        (plan or {}).get("id"),
+                        (plan or {}).get("horizon_end"),
+                    )
+                    self._report_refresh_failed(self._last_error)
+                    self._status = "applied" if self._last_apply else "waiting"
+                else:
+                    await self._fallback("refresh_failed")
+                    self._armed = False
+                    self._report_disarmed("refresh_failed")
+                    self._notify()
+                    return
 
         decision = decide_control(
             plan,
@@ -387,6 +499,7 @@ class BatteryController:
                 _LOGGER.error("Zero-grid correction failed: %s", error)
                 await self._fallback("grid_control_failed")
                 self._armed = False
+                self._report_disarmed("grid_control_failed")
                 self._notify()
                 return
 
@@ -438,6 +551,7 @@ class BatteryController:
             )
             await self.coordinator.async_request_refresh()
             self._last_error = None
+            self._clear_refresh_failed()
             return True
         except Exception as error:  # noqa: BLE001 - control must keep running
             self._last_error = str(error)
@@ -562,6 +676,7 @@ class BatteryController:
         self._last_apply = dt_util.now()
         self._fallback_applied = False
         self._status = "applied"
+        self._clear_disarmed()
         self._audit_add(
             "applied",
             reason=decision.reason,

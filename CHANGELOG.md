@@ -3,6 +3,31 @@
 All notable changes to the rebuild are documented here. The legacy add-on changelog
 remains in [`dao/CHANGELOG.md`](dao/CHANGELOG.md) until the M4 cutover.
 
+## 2.2.4
+
+### Changed
+
+- The control loop no longer disarms on a failed plan refresh. When the engine cannot
+  re-solve (e.g. an EnergyZero timeout surfacing as `502 provider_error`) but the plan it
+  already has still covers the current interval and is younger than
+  `max_plan_age_minutes` (default 30), control keeps driving the batteries on that plan,
+  logs a warning, retries after `refresh_retry_seconds` (default 60) and raises a
+  `refresh_failed` repair issue. Zero-and-disarm now happens only when the plan no longer
+  covers now or exceeds the age limit.
+- The SOC-versus-plan mismatch re-solve is softer and rate-limited: the threshold is
+  `soc_mismatch_pct` (default 10% instead of a hard-coded 5%) and it forces at most one
+  re-solve per interval, instead of every tick that drifts. A discharge hour used to
+  trigger a refresh on almost every tick, and every forced refresh was a chance to hit a
+  provider hiccup.
+- Both knobs can be overridden from the engine config's `control` section
+  (`max_plan_age_minutes`, `soc_mismatch_pct`, `refresh_retry_seconds`).
+
+### Added
+
+- A `control_disarmed` repair issue whenever control disarms itself (SOC unavailable,
+  refresh failed with no usable plan, grid control failed), cleared when it applies again
+  or when the switch is turned off deliberately.
+
 ## 2.2.3
 
 ### Added

@@ -7,8 +7,10 @@ from types import SimpleNamespace
 
 import pytest
 from homeassistant.core import ServiceCall
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 
+from custom_components.daeo.const import DOMAIN
 from custom_components.daeo.control_loop import BatteryController
 
 
@@ -96,6 +98,7 @@ class FakeApi:
     def __init__(self) -> None:
         self.soc_values: list[float | None] = []
         self.soc_maps: list[dict[str, float] | None] = []
+        self.fail_with: Exception | None = None
 
     async def async_optimize(
         self,
@@ -104,6 +107,8 @@ class FakeApi:
     ) -> dict:
         self.soc_values.append(battery_soc_pct)
         self.soc_maps.append(battery_socs_pct)
+        if self.fail_with is not None:
+            raise self.fail_with
         return {}
 
 
@@ -357,3 +362,90 @@ async def test_control_writes_every_configured_battery(hass) -> None:
     assert controller.last_power_w == -572.0
     # Both live SOCs travel to the engine, not just the first battery's.
     assert coordinator.api.soc_maps[-1] == {"One": 29.0, "Two": 57.0}
+
+
+def _prepare_entities(hass, soc: str = "29") -> None:
+    """Register the helper services and seed the entity states the tests use."""
+    hass.states.async_set("sensor.battery_soc", soc)
+    hass.states.async_set("input_number.battery_setpoint", "0")
+    hass.states.async_set("input_select.battery_mode", "idle")
+
+    async def set_value(call: ServiceCall) -> None:
+        hass.states.async_set(call.data["entity_id"], str(call.data["value"]))
+
+    async def select_option(call: ServiceCall) -> None:
+        hass.states.async_set(call.data["entity_id"], call.data["option"])
+
+    hass.services.async_register("input_number", "set_value", set_value)
+    hass.services.async_register("input_select", "select_option", select_option)
+
+
+@pytest.mark.asyncio
+async def test_refresh_failure_keeps_driving_the_current_plan(hass) -> None:
+    """A provider hiccup must not zero the fleet while the plan still covers now."""
+    now = dt_util.now()
+    plan = plan_payload(27.0, now=now)
+    coordinator = FakeCoordinator(plan, plan)
+    coordinator.api.fail_with = RuntimeError(
+        'Engine returned HTTP 502: {"error":{"code":"provider_error"}}'
+    )
+    _prepare_entities(hass)
+
+    controller = BatteryController(hass, None, coordinator)
+    await controller.async_set_armed(True)
+
+    assert controller.armed is True
+    assert controller.status == "applied"
+    # -0.143 kWh over 15 minutes is a 572 W discharge, taken from the existing plan.
+    assert float(hass.states.get("input_number.battery_setpoint").state) == pytest.approx(
+        -572.0
+    )
+    issues = ir.async_get(hass).issues
+    assert (DOMAIN, "control_disarmed") not in issues
+    refresh_issue = issues[(DOMAIN, "refresh_failed")]
+    assert "502" in refresh_issue.translation_placeholders["error"]
+
+
+@pytest.mark.asyncio
+async def test_refresh_failure_without_a_usable_plan_disarms(hass) -> None:
+    """With no plan covering the current interval, control still fails safe."""
+    now = dt_util.now()
+    stale = plan_payload(27.0, now=now - timedelta(hours=3))
+    coordinator = FakeCoordinator(stale, stale)
+    coordinator.api.fail_with = RuntimeError("Engine returned HTTP 502")
+    _prepare_entities(hass)
+
+    controller = BatteryController(hass, None, coordinator)
+    await controller.async_set_armed(True)
+
+    assert controller.armed is False
+    assert controller.status == "fallback:refresh_failed"
+    assert float(hass.states.get("input_number.battery_setpoint").state) == 0.0
+    issues = ir.async_get(hass).issues
+    assert (DOMAIN, "control_disarmed") in issues
+    assert issues[(DOMAIN, "control_disarmed")].translation_placeholders == {
+        "reason": "refresh_failed"
+    }
+
+
+@pytest.mark.asyncio
+async def test_soc_mismatch_forces_one_refresh_per_interval(hass) -> None:
+    """Drifting SOC re-solves once per interval, not on every tick."""
+    now = dt_util.now()
+    plan = plan_payload(27.0, now=now)
+    coordinator = FakeCoordinator(plan, plan)
+    _prepare_entities(hass, soc="27")
+
+    controller = BatteryController(hass, None, coordinator)
+    await controller.async_set_armed(True)
+    after_arm = len(coordinator.api.soc_values)
+
+    # SOC now sits 22 points below the plan's trajectory: that forces a re-solve.
+    hass.states.async_set("sensor.battery_soc", "5")
+    await controller.async_tick()
+    after_mismatch = len(coordinator.api.soc_values)
+    assert after_mismatch > after_arm, "the SOC drift should force a re-solve"
+
+    await controller.async_tick()
+    await controller.async_tick()
+    assert len(coordinator.api.soc_values) == after_mismatch
