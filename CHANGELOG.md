@@ -3,6 +3,26 @@
 All notable changes to the rebuild are documented here. The legacy add-on changelog
 remains in [`dao/CHANGELOG.md`](dao/CHANGELOG.md) until the M4 cutover.
 
+## 2.2.5
+
+### Fixed
+
+- The "keep controlling on the existing plan" guard added in 2.2.4 used a flat 30-minute
+  age limit, which is shorter than the loop's own refresh cadence: with
+  `interval_minutes: 60` nothing re-solves until the plan is an hour old, so the first
+  failed refresh of a perfectly healthy plan disarmed control. The limit is now
+  `max(max_plan_age_minutes, 2 * interval_minutes)` — the same bound `decide_control`
+  already uses — so a one-hour plan stays usable for two hours and a quarter-hour plan
+  for thirty minutes.
+- A plan whose age cannot be parsed but which covers the current interval is now treated
+  as usable instead of being a disarm trigger.
+
+### Added
+
+- Both the warning and the `refresh_failed` repair issue now name what triggered the
+  refresh (`forced`, `age=<s>`, `no_interval`, `no_plan`, `no_age`), so the next incident
+  does not need a guessing round. The disarm path logs its own warning with the trigger.
+
 ## 2.2.4
 
 ### Changed

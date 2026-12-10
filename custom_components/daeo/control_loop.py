@@ -153,7 +153,7 @@ class BatteryController:
         except Exception:  # noqa: BLE001 - ignore a missing issue
             _LOGGER.debug("Could not clear the disarm repair issue", exc_info=True)
 
-    def _report_refresh_failed(self, error: str | None) -> None:
+    def _report_refresh_failed(self, error: str | None, trigger: str = "unknown") -> None:
         """Surface a failed plan refresh without stopping control."""
         try:
             ir.async_create_issue(
@@ -163,7 +163,9 @@ class BatteryController:
                 is_fixable=False,
                 severity=ir.IssueSeverity.WARNING,
                 translation_key=ISSUE_REFRESH_FAILED,
-                translation_placeholders={"error": str(error or "unknown")[:200]},
+                translation_placeholders={
+                    "error": f"{str(error or 'unknown')[:160]} (trigger: {trigger})"
+                },
             )
         except Exception:  # noqa: BLE001 - never let reporting break control
             _LOGGER.debug("Could not raise the refresh repair issue", exc_info=True)
@@ -314,7 +316,16 @@ class BatteryController:
         if not plan or current_interval(plan, now) is None:
             return False
         age = plan_age_seconds(plan, now)
-        return age is not None and age <= max_age_minutes * 60
+        if age is None:
+            # It covers now; an unparseable age is not a reason to stop controlling.
+            return True
+        # A plan is legitimately as old as the loop's own refresh cadence: with
+        # interval_minutes=60 nothing re-solves until the plan is an hour old, so a flat
+        # 30-minute limit disarmed on the first failed refresh of a healthy plan. Match
+        # decide_control's own bound instead.
+        minutes = int(plan.get("interval_minutes", 15) or 15)
+        limit = max(max_age_minutes, 2.0 * max(minutes, 1))
+        return age <= limit * 60
 
     def _plan_soc_mismatch(
         self,
@@ -444,6 +455,17 @@ class BatteryController:
             or age > max(minutes * 60, 900)
             or current_interval(plan, now) is None
         )
+        trigger = (
+            "forced"
+            if forced
+            else "no_plan"
+            if plan is None
+            else "no_age"
+            if age is None
+            else f"age={age:.0f}s"
+            if age > max(minutes * 60, 900)
+            else "no_interval"
+        )
         if needs_refresh:
             refreshed = await self._refresh(now)
             data = self.coordinator.data
@@ -456,14 +478,19 @@ class BatteryController:
                         seconds=settings["refresh_retry_seconds"]
                     )
                     _LOGGER.warning(
-                        "Plan refresh failed (%s); continuing on plan %s until %s",
+                        "Plan refresh failed (%s); continuing on plan %s until %s"
+                        " [trigger=%s]",
                         self._last_error,
                         (plan or {}).get("id"),
                         (plan or {}).get("horizon_end"),
+                        trigger,
                     )
-                    self._report_refresh_failed(self._last_error)
+                    self._report_refresh_failed(self._last_error, trigger)
                     self._status = "applied" if self._last_apply else "waiting"
                 else:
+                    _LOGGER.warning(
+                        "Disarming: no usable plan (%s) [trigger=%s]", self._last_error, trigger
+                    )
                     await self._fallback("refresh_failed")
                     self._armed = False
                     self._report_disarmed("refresh_failed")

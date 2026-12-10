@@ -159,9 +159,15 @@ def test_solve_injects_one_live_soc_per_battery(tmp_path: Path) -> None:
     # Battery two is no longer planned at the 50% placeholder.
     assert socs["Two"] > socs["One"] + 20
 
-    # The aggregate SOC must be the capacity-weighted mix of both batteries.
-    expected = (20.0 * 7.2 + 55.0 * 7.0) / (7.2 + 7.0)
-    assert abs(first.soc_pct - expected) < 1.5
+    # The plan must start from the capacity-weighted mix of the live SOCs. The interval's
+    # own soc_pct is the value at its *end*, so back out whatever the first interval moved:
+    # that keeps the check independent of the time of day the suite happens to run at.
+    total_capacity = 7.2 + 7.0
+    charged = sum(entry.charge_kwh for entry in first.batteries)
+    discharged = sum(entry.discharge_kwh for entry in first.batteries)
+    start_soc = first.soc_pct + (discharged - charged) / total_capacity * 100
+    expected = (20.0 * 7.2 + 55.0 * 7.0) / total_capacity
+    assert abs(start_soc - expected) < 1.5
 
 
 def test_solve_clamps_per_battery_soc_to_device_limits(tmp_path: Path) -> None:

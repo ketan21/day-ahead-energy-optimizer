@@ -449,3 +449,31 @@ async def test_soc_mismatch_forces_one_refresh_per_interval(hass) -> None:
     await controller.async_tick()
     await controller.async_tick()
     assert len(coordinator.api.soc_values) == after_mismatch
+
+
+@pytest.mark.asyncio
+async def test_hourly_plan_survives_a_failed_refresh(hass) -> None:
+    """An hourly plan is legitimately ~an hour old; a hiccup must not disarm on age."""
+    now = dt_util.now()
+    start = now.replace(minute=0, second=0, microsecond=0)
+    plan = plan_payload(27.0, now=now)
+    plan["interval_minutes"] = 60
+    plan["intervals"][0]["start"] = start.isoformat()
+    plan["intervals"][0]["end"] = (start + timedelta(minutes=60)).isoformat()
+    plan["horizon_start"] = start.isoformat()
+    plan["horizon_end"] = (start + timedelta(minutes=60)).isoformat()
+    # Solved 50 minutes ago: past the flat 30-minute default, inside one hourly cadence.
+    plan["created_at"] = (now - timedelta(minutes=50)).isoformat()
+
+    coordinator = FakeCoordinator(plan, plan)
+    coordinator.api.fail_with = RuntimeError("Engine returned HTTP 502")
+    _prepare_entities(hass, soc="27")
+
+    controller = BatteryController(hass, None, coordinator)
+    await controller.async_set_armed(True)
+
+    assert controller.armed is True
+    assert controller.status == "applied"
+    issues = ir.async_get(hass).issues
+    assert (DOMAIN, "control_disarmed") not in issues
+    assert (DOMAIN, "refresh_failed") in issues
