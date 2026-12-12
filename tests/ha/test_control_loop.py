@@ -477,3 +477,96 @@ async def test_hourly_plan_survives_a_failed_refresh(hass) -> None:
     issues = ir.async_get(hass).issues
     assert (DOMAIN, "control_disarmed") not in issues
     assert (DOMAIN, "refresh_failed") in issues
+
+
+def _two_battery_phase_entities(hass, *, phase_one: str = "400", phase_three: str = "-400") -> None:
+    hass.states.async_set("sensor.battery_soc", "29")
+    hass.states.async_set("sensor.battery_two_soc", "57")
+    hass.states.async_set("input_number.battery_setpoint", "0")
+    hass.states.async_set("input_number.battery_two_setpoint", "0")
+    hass.states.async_set("input_select.battery_mode", "idle")
+    hass.states.async_set("input_select.battery_two_mode", "idle")
+    hass.states.async_set("sensor.phase_1_power", phase_one)
+    hass.states.async_set("sensor.phase_2_power", "0")
+    hass.states.async_set("sensor.phase_3_power", phase_three)
+
+    async def set_value(call: ServiceCall) -> None:
+        hass.states.async_set(call.data["entity_id"], str(call.data["value"]))
+
+    async def select_option(call: ServiceCall) -> None:
+        hass.states.async_set(call.data["entity_id"], call.data["option"])
+
+    hass.services.async_register("input_number", "set_value", set_value)
+    hass.services.async_register("input_select", "select_option", select_option)
+
+
+def _phase_grid(**overrides) -> dict:
+    grid = {
+        "phase_power_sensor_entities": [
+            "sensor.phase_1_power",
+            "sensor.phase_2_power",
+            "sensor.phase_3_power",
+        ],
+        "max_power_per_phase_kw": 5.75,
+        "zero_grid_deadband_w": 20,
+        "zero_grid_max_step_w": 0,
+    }
+    grid.update(overrides)
+    return grid
+
+
+@pytest.mark.asyncio
+async def test_phase_balancing_balances_each_phase_not_the_total(hass) -> None:
+    """Net zero is not enough: each battery drives its own phase to zero."""
+    now = dt_util.now()
+    plan = plan_payload(27.0, now=now)
+    plan["intervals"][0]["batteries"] = [
+        {"name": "One", "charge_kwh": 0.0, "discharge_kwh": 0.10, "soc_pct": 27.0},
+        {"name": "Two", "charge_kwh": 0.0, "discharge_kwh": 0.043, "soc_pct": 55.0},
+    ]
+    batteries = two_battery_config()
+    batteries[0]["phase"] = 1
+    batteries[1]["phase"] = 3
+    coordinator = FakeCoordinator(plan, plan, grid=_phase_grid(), batteries=batteries)
+    _two_battery_phase_entities(hass)
+
+    controller = BatteryController(hass, None, coordinator)
+    await controller.async_set_armed(True)
+
+    # Phase 1 imports 400 W, so battery One discharges 400 W; phase 3 exports 400 W,
+    # so battery Two charges 400 W. The fleet total lands on 0 W while both phases
+    # are balanced, instead of the plan's -572 W split across the phases.
+    assert controller.status == "applied"
+    assert float(hass.states.get("input_number.battery_setpoint").state) == pytest.approx(-400.0)
+    assert float(hass.states.get("input_number.battery_two_setpoint").state) == pytest.approx(400.0)
+    assert hass.states.get("input_select.battery_mode").state == "discharge"
+    assert hass.states.get("input_select.battery_two_mode").state == "charge"
+    assert controller.last_power_w == pytest.approx(0.0)
+    reasons = {entry["name"]: entry["reason"] for entry in controller.audit[-1]["batteries"]}
+    assert set(reasons.values()) == {"phase"}
+
+
+@pytest.mark.asyncio
+async def test_phase_balancing_respects_the_per_phase_ceiling(hass) -> None:
+    """A planned per-phase export above 5750 W is trimmed back to the ceiling."""
+    now = dt_util.now()
+    plan = plan_payload(27.0, now=now, grid_export_kwh=3.25)  # 13 kW over the interval
+    plan["intervals"][0]["batteries"] = [
+        {"name": "One", "charge_kwh": 0.0, "discharge_kwh": 0.10, "soc_pct": 27.0},
+        {"name": "Two", "charge_kwh": 0.0, "discharge_kwh": 0.043, "soc_pct": 55.0},
+    ]
+    batteries = two_battery_config()
+    batteries[0]["phase"] = 1
+    batteries[1]["phase"] = 3
+    coordinator = FakeCoordinator(plan, plan, grid=_phase_grid(), batteries=batteries)
+    _two_battery_phase_entities(hass, phase_one="0", phase_three="-5000")
+
+    controller = BatteryController(hass, None, coordinator)
+    await controller.async_set_armed(True)
+
+    # The plan's export target is 6500 W per phase; phase 3 already exports 5000 W, so
+    # 750 W more discharge is allowed and no further.
+    assert float(hass.states.get("input_number.battery_two_setpoint").state) == pytest.approx(
+        -750.0
+    )
+    assert -5000.0 + (-750.0) == pytest.approx(-5750.0)

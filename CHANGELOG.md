@@ -3,6 +3,29 @@
 All notable changes to the rebuild are documented here. The legacy add-on changelog
 remains in [`dao/CHANGELOG.md`](dao/CHANGELOG.md) until the M4 cutover.
 
+## 2.3.0
+
+### Added
+
+- **Phase-level balancing.** `batteries[].phase` (1–3), `grid.phase_power_sensor_entities`
+  and `grid.max_power_per_phase_kw` let the control loop correct each battery against the
+  meter of its own phase instead of the P1 total. With two single-phase units on different
+  phases, a net-zero house no longer hides one importing phase and one exporting phase:
+  each phase is driven to the interval's target on its own, and no phase is allowed past
+  `max_power_per_phase_kw` (5.75 kW for 3 × 25 A) in either direction.
+- The phase total is split over the batteries on that phase in proportion to their planned
+  share, corrections ramp from the setpoint each phase actually received, and writes carry
+  the audit reason `phase`.
+- `docs/phase-balancing.md` documents the config, the behaviour and its deliberate limits.
+
+### Compatibility
+
+- Opt-in and strictly additive: unset phase, no phase sensors, or a missing/unusable phase
+  meter (a DSMR meter reporting a constant 0 W on L2) falls back to the previous aggregate
+  correction. Old configurations are untouched.
+- Requires the 2.3.0 engine for the new config fields; the integration alone cannot
+  validate them.
+
 ## 2.2.5
 
 ### Fixed

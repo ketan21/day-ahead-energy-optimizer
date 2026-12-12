@@ -464,6 +464,17 @@ class BatteryConfig(DaeoModel):
 
     name: str = Field(default="Battery", min_length=1, max_length=80)
     enabled: bool = Field(default=True)
+    phase: int | None = Field(
+        default=None,
+        ge=1,
+        le=3,
+        json_schema_extra={
+            "x-ui-group": "Devices",
+            "x-ui-section": "Battery",
+            "x-help": "Grid phase (1, 2 or 3) this unit is wired to. Set it together with "
+            "grid phases to balance each phase separately instead of the total.",
+        },
+    )
     capacity_kwh: float = Field(
         gt=0,
         json_schema_extra={"x-ui-group": "Devices", "x-ui-section": "Battery", "x-unit": "kWh"},
@@ -940,6 +951,32 @@ class GridConfig(DaeoModel):
             "x-unit": "W",
             "x-help": "Maximum battery setpoint change per control tick. Zero disables "
             "the ramp limit.",
+        },
+    )
+    phase_power_sensor_entities: list[EntityId] = Field(
+        default_factory=list,
+        max_length=3,
+        description="Per-phase net power sensors in W, phase 1 first. Positive means import.",
+        json_schema_extra={
+            "x-ui-group": "Devices",
+            "x-ui-section": "Phase balancing",
+            "x-ui-widget-filter": "sensor",
+            "x-unit": "W",
+            "x-help": "One net power sensor per phase, in order (phase 1, 2, 3). With these "
+            "and a phase on each battery, the control loop balances every phase instead "
+            "of the total, so one phase is never left importing while another exports.",
+        },
+    )
+    max_power_per_phase_kw: float | None = Field(
+        default=None,
+        gt=0,
+        json_schema_extra={
+            "x-ui-group": "Devices",
+            "x-ui-section": "Phase balancing",
+            "x-unit": "kW",
+            "x-help": "Hard ceiling per phase, e.g. 5.75 for a 3x25 A connection "
+            "(25 A x 230 V). Battery setpoints are clamped so no phase crosses it in "
+            "either direction.",
         },
     )
 

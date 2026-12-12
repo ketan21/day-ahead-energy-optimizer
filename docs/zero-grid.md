@@ -92,3 +92,9 @@ it just prefers zero exchange when the price spread does not justify trading.
 - Self-consumption is a soft priority: avoid curtailment and unnecessary exchange,
   then use profitable arbitrage when the prices justify it. Arbitrage mode removes
   the preference entirely.
+
+## Per-phase correction
+
+When batteries sit on different phases, a balanced total is not a balanced house — see
+[phase-balancing.md](phase-balancing.md) for the opt-in per-phase correction and its
+ceiling on each phase.

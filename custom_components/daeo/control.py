@@ -45,6 +45,56 @@ def battery_weight_kw(battery: dict[str, Any], power_w: float) -> float:
     return max(weight, 0.0)
 
 
+def phase_corrected_power(
+    base_power_w: float,
+    phase_power_w: float,
+    *,
+    target_grid_w: float = 0.0,
+    max_charge_w: float,
+    max_discharge_w: float,
+    phase_limit_w: float | None = None,
+    deadband_w: float = 30.0,
+    max_step_w: float = 1000.0,
+    last_power_w: float | None = None,
+    minimum_power_w: float = 0.0,
+) -> float | None:
+    """Correct a battery setpoint against the meter of *its own* phase.
+
+    Same contract as :func:`grid_corrected_power` — positive battery power charges,
+    positive grid power imports — but the error comes from a single phase and the
+    result additionally never pushes that phase past ``phase_limit_w``. Returns
+    ``None`` when no write is needed. Pure, so the behaviour is scenario-testable.
+    """
+    error_w = phase_power_w - target_grid_w
+    if abs(error_w) <= deadband_w:
+        return None
+
+    # ``base_power_w`` is what this phase's batteries are already doing and is
+    # therefore part of ``phase_power_w``; correct incrementally like the aggregate
+    # path does, then project the phase power that correction would produce.
+    adjusted = base_power_w - error_w
+    adjusted = max(-max_discharge_w, min(max_charge_w, adjusted))
+
+    if phase_limit_w is not None and phase_limit_w > 0:
+        projected = phase_power_w + (adjusted - base_power_w)
+        if projected > phase_limit_w:
+            adjusted -= projected - phase_limit_w
+        elif projected < -phase_limit_w:
+            adjusted += -phase_limit_w - projected
+        adjusted = max(-max_discharge_w, min(max_charge_w, adjusted))
+
+    if max_step_w > 0 and last_power_w is not None:
+        delta = adjusted - last_power_w
+        delta = max(-max_step_w, min(max_step_w, delta))
+        adjusted = last_power_w + delta
+
+    if abs(adjusted) < max(minimum_power_w, 1.0):
+        adjusted = 0.0
+    if last_power_w is not None and abs(adjusted - last_power_w) < deadband_w:
+        return None
+    return round(adjusted, 1)
+
+
 def planned_battery_powers(
     interval: dict[str, Any] | None,
     batteries: list[dict[str, Any]],
