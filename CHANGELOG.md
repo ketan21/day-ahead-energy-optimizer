@@ -3,6 +3,24 @@
 All notable changes to the rebuild are documented here. The legacy add-on changelog
 remains in [`dao/CHANGELOG.md`](dao/CHANGELOG.md) until the M4 cutover.
 
+## 2.3.1
+
+### Changed
+
+- **The per-phase feature is a ceiling guard, not a balancer.** Battery setpoints are
+  written exactly as the plan and the P1 correction decide, and are only touched when the
+  battery's own phase is already past `grid.max_power_per_phase_kw`: a charging unit
+  charges less by exactly the excess, an idle or discharging unit discharges. Phases are
+  never equalised and energy is never moved between them, because a phase-blind LP has no
+  business overriding the plan's economics for anything short of an overload.
+- Settings section renamed `Phase balancing` → `Phase limits`, help texts rewritten, and
+  `docs/phase-balancing.md` replaced by `docs/phase-load-limit.md`.
+
+### Added
+
+- A phase that is over its ceiling forces a write even when the plan's setpoint and the P1
+  correction have nothing to change, so an otherwise idle battery still covers the excess.
+
 ## 2.3.0
 
 ### Added

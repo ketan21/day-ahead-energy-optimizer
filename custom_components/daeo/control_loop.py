@@ -31,7 +31,7 @@ from .control import (
     decide_control,
     desired_mode,
     grid_corrected_power,
-    phase_corrected_power,
+    phase_limit_clamp,
     planned_battery_powers,
     scale_battery_powers,
     setpoint_write_value,
@@ -78,7 +78,6 @@ class BatteryController:
         self._last_refresh: datetime | None = None
         self._force_refresh = False
         self._mismatch_forced_for: datetime | None = None
-        self._last_phase_power: dict[int, float] = {}
         self._fallback_applied = False
         self._last_fallback_reason: str | None = None
         self._audit: list[dict[str, Any]] = []
@@ -242,110 +241,78 @@ class BatteryController:
             return None
         return -value if invert else value
 
-    def _phase_corrected_targets(
-        self,
-        interval: dict[str, Any] | None,
-        batteries: list[dict[str, Any]],
-        planned: dict[str, float],
-    ) -> dict[str, float] | None:
-        """Per-battery setpoints balanced against each battery's own phase.
-
-        Returns ``None`` when phase balancing is not configured, when any battery has
-        no usable phase, or when a phase meter is missing: the caller then falls back
-        to the aggregate correction, which is exactly the pre-2.3.0 behaviour.
-        """
+    def _phase_limit_settings(self) -> tuple[list[Any], float | None, bool]:
+        """Configured phase meters, ceiling in W, and meter inversion."""
         config = self.coordinator.data.config if self.coordinator.data else {}
         grid = (config or {}).get("grid") or {}
         sensors = list(grid.get("phase_power_sensor_entities") or [])
-        if not interval or not sensors or not batteries:
-            return None
-        if (
-            float(interval.get("battery_charge_kwh", 0.0)) <= 1e-6
-            and float(interval.get("battery_discharge_kwh", 0.0)) <= 1e-6
-        ):
-            # Explicitly idle: do not invent battery activity.
-            return None
-
-        groups: dict[int, list[dict[str, Any]]] = {}
-        for battery in batteries:
-            raw = battery.get("phase")
-            if raw is None:
-                return None
-            try:
-                phase = int(raw)
-            except (TypeError, ValueError):
-                return None
-            if not 1 <= phase <= 3:
-                return None
-            groups.setdefault(phase, []).append(battery)
-        if not groups:
-            return None
-
-        invert = bool(grid.get("power_sensor_invert"))
         try:
             limit_kw = float(grid.get("max_power_per_phase_kw") or 0.0)
         except (TypeError, ValueError):
             limit_kw = 0.0
         limit_w = limit_kw * 1000 if limit_kw > 0 else None
-        deadband_w = float(grid.get("zero_grid_deadband_w", 30.0))
-        max_step_w = float(grid.get("zero_grid_max_step_w", 1000.0))
+        return sensors, limit_w, bool(grid.get("power_sensor_invert"))
 
-        start = parse_datetime(interval["start"])
-        end = parse_datetime(interval["end"])
-        hours = max((end - start).total_seconds() / 3600, 1e-6)
-        aggregate_target_w = (
-            float(interval.get("grid_import_kwh", 0.0))
-            - float(interval.get("grid_export_kwh", 0.0))
-        ) / hours * 1000
-        # The plan only knows the total; share its target across the phases we drive
-        # so self-consumption intervals target zero on every phase.
-        per_phase_target_w = aggregate_target_w / len(groups)
+    def _apply_phase_limits(
+        self,
+        scaled: dict[str, float],
+        batteries: list[dict[str, Any]],
+    ) -> tuple[dict[str, float], bool]:
+        """Keep every phase inside its ceiling; never move load between phases.
 
-        targets: dict[str, float] = {}
+        A setpoint is only touched when the phase it sits on would otherwise cross
+        ``max_power_per_phase_kw``: a charging unit is backed off first, and if backing
+        off is not enough it goes to (slight) discharge to pull the phase back under the
+        ceiling. Everything else passes through exactly as planned.
+        """
+        sensors, limit_w, invert = self._phase_limit_settings()
+        if not sensors or limit_w is None or not batteries:
+            return scaled, False
+
         changed = False
-        for phase, members in groups.items():
+        for battery in batteries:
+            name = str(battery.get("name") or battery.get("setpoint_entity") or "")
+            if name not in scaled:
+                continue
+            raw_phase = battery.get("phase")
+            try:
+                phase = int(raw_phase) if raw_phase is not None else 0
+            except (TypeError, ValueError):
+                continue
+            if phase < 1 or phase > 3:
+                continue
             phase_power = self._phase_power(sensors, phase, invert)
             if phase_power is None:
-                return None
-            names = [
-                str(member.get("name") or member.get("setpoint_entity") or "")
-                for member in members
-            ]
-            # Incremental, like the aggregate path: correct from what this phase's
-            # batteries are already set to (0 W when nothing was written yet).
-            base = self._last_phase_power.get(phase, 0.0)
-            corrected = phase_corrected_power(
-                base,
+                continue
+            limited = phase_limit_clamp(
+                scaled[name],
                 phase_power,
-                target_grid_w=per_phase_target_w,
-                max_charge_w=sum(
-                    float(member.get("max_charge_kw", 0.0)) * 1000 for member in members
-                ),
-                max_discharge_w=sum(
-                    float(member.get("max_discharge_kw", 0.0)) * 1000 for member in members
-                ),
                 phase_limit_w=limit_w,
-                deadband_w=deadband_w,
-                max_step_w=max_step_w,
-                last_power_w=self._last_phase_power.get(phase),
-                minimum_power_w=sum(
-                    float(member.get("minimum_power_kw", 0.0)) * 1000
-                    for member in members
-                ),
+                max_charge_w=float(battery.get("max_charge_kw", 0.0)) * 1000,
+                max_discharge_w=float(battery.get("max_discharge_kw", 0.0)) * 1000,
             )
-            if corrected is not None:
+            if abs(limited - scaled[name]) > 0.5:
+                scaled[name] = limited
                 changed = True
-            group_total = base if corrected is None else corrected
-            share = {name: planned.get(name, 0.0) for name in names}
-            if all(abs(value) < 1e-9 for value in share.values()):
-                share = dict.fromkeys(names, 1.0)
-            for name, value in scale_battery_powers(share, group_total, members).items():
-                targets[name] = value
-        if not changed:
-            # Every phase already sits on target: let the caller keep its own path so
-            # the loop does not rewrite setpoints it has nothing to add to.
-            return None
-        return targets
+        return scaled, changed
+
+    def _phase_limit_breached(self, batteries: list[dict[str, Any]]) -> bool:
+        """True when a phase carrying a battery is already outside its ceiling."""
+        sensors, limit_w, invert = self._phase_limit_settings()
+        if not sensors or limit_w is None:
+            return False
+        for battery in batteries:
+            raw_phase = battery.get("phase")
+            try:
+                phase = int(raw_phase) if raw_phase is not None else 0
+            except (TypeError, ValueError):
+                continue
+            if phase < 1 or phase > 3:
+                continue
+            phase_power = self._phase_power(sensors, phase, invert)
+            if phase_power is not None and abs(phase_power) > limit_w:
+                return True
+        return False
 
     def _zero_grid_adjustment(
         self,
@@ -638,7 +605,6 @@ class BatteryController:
 
         interval = current_interval(plan, now)
         adjusted = None
-        phase_targets = None
         if decision.action in ("apply", "none"):
             try:
                 correction_base = (
@@ -658,44 +624,27 @@ class BatteryController:
                 self._report_disarmed("grid_control_failed")
                 self._notify()
                 return
-            try:
-                planned = planned_battery_powers(interval, batteries, minutes)
-                phase_targets = self._phase_corrected_targets(
-                    interval, batteries, planned
-                )
-            except Exception as error:  # noqa: BLE001 - never break control on a meter read
-                _LOGGER.warning("Phase balancing skipped: %s", error)
-                phase_targets = None
-
-        if phase_targets is not None:
-            target_total = round(sum(phase_targets.values()), 1)
-        else:
-            target_total = adjusted if adjusted is not None else decision.power_w
 
         if decision.action == "apply":
             await self._apply(
                 decision,
                 batteries,
                 interval=interval,
-                power_w=target_total,
+                power_w=adjusted if adjusted is not None else decision.power_w,
                 plan_power_w=decision.power_w,
                 interval_minutes=minutes,
-                targets_override=phase_targets,
-                reason_override="phase" if phase_targets is not None else None,
             )
         elif decision.action == "none" and (
-            adjusted is not None or phase_targets is not None
+            adjusted is not None or self._phase_limit_breached(batteries)
         ):
             await self._apply(
                 decision,
                 batteries,
                 interval=interval,
-                power_w=target_total,
+                power_w=adjusted,
                 plan_power_w=decision.power_w,
                 record_plan=False,
                 interval_minutes=minutes,
-                targets_override=phase_targets,
-                reason_override="phase" if phase_targets is not None else None,
             )
         elif decision.action == "fallback":
             if (
@@ -776,27 +725,23 @@ class BatteryController:
         plan_power_w: float | None = None,
         record_plan: bool = True,
         interval_minutes: int = 15,
-        targets_override: dict[str, float] | None = None,
-        reason_override: str | None = None,
     ) -> None:
         """Write the interval's setpoint to every configured battery."""
         aggregate = decision.power_w if power_w is None else power_w
         correction_reason = decision.reason
-        if reason_override:
-            correction_reason = reason_override
-        elif abs(aggregate - decision.power_w) > 1e-6:
+        if abs(aggregate - decision.power_w) > 1e-6:
             correction_reason = "zero_grid"
-        if targets_override is not None:
-            scaled = dict(targets_override)
-            correction_reason = reason_override or "phase"
-        else:
-            targets = planned_battery_powers(interval, batteries, interval_minutes)
-            if not targets:
-                targets = {
-                    str(battery.get("name") or battery.get("setpoint_entity") or ""): 0.0
-                    for battery in batteries
-                }
-            scaled = scale_battery_powers(targets, aggregate, batteries)
+        targets = planned_battery_powers(interval, batteries, interval_minutes)
+        if not targets:
+            targets = {
+                str(battery.get("name") or battery.get("setpoint_entity") or ""): 0.0
+                for battery in batteries
+            }
+        scaled = scale_battery_powers(targets, aggregate, batteries)
+        scaled, phase_limited = self._apply_phase_limits(scaled, batteries)
+        if phase_limited:
+            # The plan and the P1 correction asked for something a phase cannot carry.
+            correction_reason = "phase_limit"
 
         written: list[dict[str, Any]] = []
         failures: list[str] = []
@@ -851,25 +796,6 @@ class BatteryController:
         self._last_power_w = round(
             sum(float(entry["power_w"]) for entry in written), 1
         )
-        # Remember what each phase actually got, so the phase correction ramps from
-        # the real setpoint instead of a stale one.
-        by_name = {
-            str(battery.get("name") or battery.get("setpoint_entity") or ""): battery
-            for battery in batteries
-        }
-        phase_totals: dict[int, float] = {}
-        for entry in written:
-            battery = by_name.get(str(entry["name"])) or {}
-            raw_phase = battery.get("phase")
-            try:
-                phase = int(raw_phase) if raw_phase is not None else 0
-            except (TypeError, ValueError):
-                continue
-            if phase < 1 or phase > 3:
-                continue
-            phase_totals[phase] = phase_totals.get(phase, 0.0) + float(entry["power_w"])
-        if phase_totals:
-            self._last_phase_power.update(phase_totals)
         if record_plan:
             self._last_plan_power_w = (
                 decision.power_w if plan_power_w is None else plan_power_w

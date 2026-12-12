@@ -472,7 +472,8 @@ class BatteryConfig(DaeoModel):
             "x-ui-group": "Devices",
             "x-ui-section": "Battery",
             "x-help": "Grid phase (1, 2 or 3) this unit is wired to. Set it together with "
-            "grid phases to balance each phase separately instead of the total.",
+            "the per-phase sensors and ceiling so this battery is throttled when its own "
+            "phase would exceed the maximum load.",
         },
     )
     capacity_kwh: float = Field(
@@ -959,12 +960,12 @@ class GridConfig(DaeoModel):
         description="Per-phase net power sensors in W, phase 1 first. Positive means import.",
         json_schema_extra={
             "x-ui-group": "Devices",
-            "x-ui-section": "Phase balancing",
+            "x-ui-section": "Phase limits",
             "x-ui-widget-filter": "sensor",
             "x-unit": "W",
-            "x-help": "One net power sensor per phase, in order (phase 1, 2, 3). With these "
-            "and a phase on each battery, the control loop balances every phase instead "
-            "of the total, so one phase is never left importing while another exports.",
+            "x-help": "One net power sensor per phase, in order (phase 1, 2, 3). Together "
+            "with a phase on each battery and a ceiling below, the control loop backs a "
+            "battery off instead of letting its own phase exceed the maximum load.",
         },
     )
     max_power_per_phase_kw: float | None = Field(
@@ -972,11 +973,12 @@ class GridConfig(DaeoModel):
         gt=0,
         json_schema_extra={
             "x-ui-group": "Devices",
-            "x-ui-section": "Phase balancing",
+            "x-ui-section": "Phase limits",
             "x-unit": "kW",
-            "x-help": "Hard ceiling per phase, e.g. 5.75 for a 3x25 A connection "
-            "(25 A x 230 V). Battery setpoints are clamped so no phase crosses it in "
-            "either direction.",
+            "x-help": "Maximum load per phase, e.g. 5.75 for a 3x25 A connection "
+            "(25 A x 230 V). A battery on a phase that would cross this ceiling is "
+            "throttled: charging is reduced first, and only if that is not enough does "
+            "it discharge to pull the phase back under the limit.",
         },
     )
 

@@ -149,4 +149,4 @@ def test_phase_fields_appear_in_the_settings_schema() -> None:
     assert battery["x-ui-section"] == "Battery"
     assert "x-help" in battery
     grid = schema["$defs"]["GridConfig"]["properties"]
-    assert grid["max_power_per_phase_kw"]["x-ui-section"] == "Phase balancing"
+    assert grid["max_power_per_phase_kw"]["x-ui-section"] == "Phase limits"

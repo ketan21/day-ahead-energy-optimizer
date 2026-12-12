@@ -93,8 +93,8 @@ it just prefers zero exchange when the price spread does not justify trading.
   then use profitable arbitrage when the prices justify it. Arbitrage mode removes
   the preference entirely.
 
-## Per-phase correction
+## Per-phase ceiling
 
-When batteries sit on different phases, a balanced total is not a balanced house — see
-[phase-balancing.md](phase-balancing.md) for the opt-in per-phase correction and its
-ceiling on each phase.
+When batteries sit on different phases, the P1 total can look fine while one phase is
+near its fuse rating. See [phase-load-limit.md](phase-load-limit.md) for the opt-in
+per-phase ceiling that throttles a battery on an overloaded phase.
