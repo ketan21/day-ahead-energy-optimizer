@@ -3,6 +3,23 @@
 All notable changes to the rebuild are documented here. The legacy add-on changelog
 remains in [`dao/CHANGELOG.md`](dao/CHANGELOG.md) until the M4 cutover.
 
+## Unreleased
+
+### Fixed
+
+- **The live grid correction now uses every battery.** The corrected setpoint is a fleet
+  target, but it was split by the plan's proportions alone: a battery the plan gave no
+  share in that interval stayed at 0 W however large the correction grew, and the part a
+  battery could not carry past its own power limit was dropped instead of handed on. So
+  with two units the loop could sit at one unit's 2.3 kW cap while the meter still
+  imported and the other unit had 2.3 kW of headroom free. `allocate_battery_powers` now
+  redistributes that residual over the batteries that still have headroom, in proportion
+  to it, and nothing changes while no limit bites.
+- **A battery's own power limit is no longer reported as `phase_limit`.** The phase guard
+  applies the battery limits inside `phase_limit_clamp`, so reaching a battery's own
+  2.3 kW cap set the `phase_limit` audit reason (and hid the `zero_grid` reason).
+  Only a deviation past the battery limits is attributed to the phase ceiling now.
+
 ## 2.3.1
 
 ### Changed

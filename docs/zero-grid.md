@@ -45,6 +45,12 @@ arbitrage plan it is the planned import/export, so the controller follows that t
 The correction is clamped to the battery limits, SOC guard, deadband, and maximum
 step. It is written through the verified Anker setpoint path.
 
+The correction is a **fleet** target. It is split over the batteries in the plan's
+proportions, and whatever a battery cannot carry — because it reached its own power
+limit — is handed to the batteries that still have headroom, in proportion to that
+headroom. A battery the plan gave no share in that interval is therefore still used
+when the corrected total needs more than the planned unit can deliver.
+
 If the plan explicitly marks the battery idle (no charge or discharge), the
 controller does not invent battery activity. That happens when the battery is at a
 limit or cannot help.

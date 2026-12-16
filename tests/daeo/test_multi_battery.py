@@ -278,6 +278,66 @@ def test_scale_battery_powers_matches_grid_correction() -> None:
     assert idle["One"] == pytest.approx(400.0)
 
 
+def test_allocate_recruits_the_idle_battery_when_the_planned_one_clamps() -> None:
+    """The fleet correction is a fleet target: what one unit cannot carry, the other does."""
+    control = _integration_module("control")
+    batteries = [
+        {"name": "One", "max_charge_kw": 2.3, "max_discharge_kw": 2.3},
+        {"name": "Two", "max_charge_kw": 2.3, "max_discharge_kw": 2.3},
+    ]
+    # The plan put the whole 819 W on Two; the zero-grid correction wants 3058 W.
+    targets = {"One": 0.0, "Two": -819.0}
+    allocation = control.allocate_battery_powers(targets, -3058.0, batteries)
+    assert allocation["Two"] == pytest.approx(-2300.0)
+    assert allocation["One"] == pytest.approx(-758.0)
+    assert sum(allocation.values()) == pytest.approx(-3058.0)
+
+
+def test_allocate_recruits_in_the_charging_direction_too() -> None:
+    control = _integration_module("control")
+    batteries = [
+        {"name": "One", "max_charge_kw": 2.3, "max_discharge_kw": 2.3},
+        {"name": "Two", "max_charge_kw": 2.3, "max_discharge_kw": 2.3},
+    ]
+    allocation = control.allocate_battery_powers({"One": 0.0, "Two": 1000.0}, 4000.0, batteries)
+    assert allocation["Two"] == pytest.approx(2300.0)
+    assert allocation["One"] == pytest.approx(1700.0)
+
+
+def test_allocate_matches_the_proportional_split_when_nothing_clamps() -> None:
+    control = _integration_module("control")
+    batteries = [
+        {"name": "One", "max_charge_kw": 2.3, "max_discharge_kw": 2.3},
+        {"name": "Two", "max_charge_kw": 2.3, "max_discharge_kw": 2.3},
+    ]
+    allocation = control.allocate_battery_powers({"One": 700.0, "Two": 300.0}, 2000.0, batteries)
+    assert allocation["One"] == pytest.approx(1400.0)
+    assert allocation["Two"] == pytest.approx(600.0)
+
+
+def test_allocate_leaves_the_shortfall_when_the_fleet_has_no_headroom() -> None:
+    control = _integration_module("control")
+    batteries = [
+        {"name": "One", "max_charge_kw": 2.3, "max_discharge_kw": 2.3},
+        {"name": "Two", "max_charge_kw": 2.3, "max_discharge_kw": 2.3},
+    ]
+    allocation = control.allocate_battery_powers({"One": 0.0, "Two": -819.0}, -5000.0, batteries)
+    assert allocation["One"] == pytest.approx(-2300.0)
+    assert allocation["Two"] == pytest.approx(-2300.0)
+
+
+def test_allocate_respects_a_smaller_second_battery() -> None:
+    """A 1.2 kW unit on the same phase never absorbs more than its own limit."""
+    control = _integration_module("control")
+    batteries = [
+        {"name": "One", "max_charge_kw": 1.2, "max_discharge_kw": 1.2},
+        {"name": "Two", "max_charge_kw": 2.3, "max_discharge_kw": 2.3},
+    ]
+    allocation = control.allocate_battery_powers({"One": 0.0, "Two": -819.0}, -3500.0, batteries)
+    assert allocation["One"] == pytest.approx(-1200.0)
+    assert allocation["Two"] == pytest.approx(-2300.0)
+
+
 def test_clamp_battery_power_respects_device_limits() -> None:
     control = _integration_module("control")
     battery = {

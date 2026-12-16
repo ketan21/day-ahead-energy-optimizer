@@ -26,6 +26,7 @@ from .const import (
 )
 from .control import (
     ControlDecision,
+    allocate_battery_powers,
     clamp_battery_power,
     clamp_power_for_soc,
     decide_control,
@@ -33,7 +34,6 @@ from .control import (
     grid_corrected_power,
     phase_limit_clamp,
     planned_battery_powers,
-    scale_battery_powers,
     setpoint_write_value,
 )
 from .coordinator import DaeoCoordinator
@@ -284,6 +284,7 @@ class BatteryController:
             phase_power = self._phase_power(sensors, phase, invert)
             if phase_power is None:
                 continue
+            own = clamp_battery_power(scaled[name], battery)
             limited = phase_limit_clamp(
                 scaled[name],
                 phase_power,
@@ -291,7 +292,9 @@ class BatteryController:
                 max_charge_w=float(battery.get("max_charge_kw", 0.0)) * 1000,
                 max_discharge_w=float(battery.get("max_discharge_kw", 0.0)) * 1000,
             )
-            if abs(limited - scaled[name]) > 0.5:
+            # phase_limit_clamp applies the battery's own limits too; only a deviation
+            # that goes past them came from the phase ceiling.
+            if abs(limited - own) > 0.5:
                 scaled[name] = limited
                 changed = True
         return scaled, changed
@@ -737,7 +740,7 @@ class BatteryController:
                 str(battery.get("name") or battery.get("setpoint_entity") or ""): 0.0
                 for battery in batteries
             }
-        scaled = scale_battery_powers(targets, aggregate, batteries)
+        scaled = allocate_battery_powers(targets, aggregate, batteries)
         scaled, phase_limited = self._apply_phase_limits(scaled, batteries)
         if phase_limited:
             # The plan and the P1 correction asked for something a phase cannot carry.

@@ -146,6 +146,70 @@ def scale_battery_powers(
     }
 
 
+def allocate_battery_powers(
+    targets: dict[str, float],
+    total_w: float,
+    batteries: list[dict[str, Any]],
+) -> dict[str, float]:
+    """Split a fleet setpoint over the batteries and hand any residual on.
+
+    ``scale_battery_powers`` keeps the plan's proportions, so a battery the plan gave
+    no share stays at exactly 0 W however large the correction grows, and a battery
+    that hits its own power limit simply loses the part it could not carry. The
+    zero-grid correction is a fleet target, so whatever a clamped battery could not
+    deliver is redistributed over the batteries that still have headroom, in
+    proportion to that headroom. Nothing changes while no clamp bites.
+    """
+    allocation = scale_battery_powers(targets, total_w, batteries)
+    if not allocation:
+        return allocation
+
+    limits: dict[str, tuple[float | None, float | None]] = {}
+    for battery in batteries:
+        name = str(battery.get("name") or battery.get("setpoint_entity") or "")
+        if name not in allocation:
+            continue
+        charge_w = float(battery.get("max_charge_kw") or 0.0) * 1000
+        discharge_w = float(battery.get("max_discharge_kw") or 0.0) * 1000
+        limits[name] = (
+            charge_w if charge_w > 0 else None,
+            discharge_w if discharge_w > 0 else None,
+        )
+
+    def clamp(name: str, power_w: float) -> float:
+        charge_w, discharge_w = limits.get(name, (None, None))
+        if charge_w is not None:
+            power_w = min(charge_w, power_w)
+        if discharge_w is not None:
+            power_w = max(-discharge_w, power_w)
+        return power_w
+
+    allocation = {name: clamp(name, power) for name, power in allocation.items()}
+    for _ in range(len(allocation)):
+        residual = total_w - sum(allocation.values())
+        if abs(residual) < 0.5:
+            break
+        headroom: dict[str, float] = {}
+        for name, power in allocation.items():
+            charge_w, discharge_w = limits.get(name, (None, None))
+            if residual < 0:
+                room = (
+                    abs(residual)
+                    if discharge_w is None
+                    else max(power + discharge_w, 0.0)
+                )
+            else:
+                room = abs(residual) if charge_w is None else max(charge_w - power, 0.0)
+            if room > 0.5:
+                headroom[name] = room
+        if not headroom:
+            break
+        room_sum = sum(headroom.values())
+        for name, room in headroom.items():
+            allocation[name] = clamp(name, allocation[name] + residual * room / room_sum)
+    return {name: round(power, 1) for name, power in allocation.items()}
+
+
 def clamp_battery_power(
     power_w: float,
     battery: dict[str, Any],

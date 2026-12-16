@@ -598,3 +598,76 @@ async def test_phases_are_ignored_without_a_configured_ceiling(hass) -> None:
     assert float(hass.states.get("input_number.battery_two_setpoint").state) == pytest.approx(
         -172.0
     )
+
+
+def _two_battery_discharge_plan(now) -> dict:
+    """Plan whose whole 1000 W discharge sits on battery Two."""
+    plan = plan_payload(27.0, now=now, battery_discharge_kwh=0.25)
+    plan["intervals"][0]["batteries"] = [
+        {"name": "One", "charge_kwh": 0.0, "discharge_kwh": 0.0, "soc_pct": 27.0},
+        {"name": "Two", "charge_kwh": 0.0, "discharge_kwh": 0.25, "soc_pct": 55.0},
+    ]
+    return plan
+
+
+@pytest.mark.asyncio
+async def test_fleet_correction_recruits_the_idle_battery(hass) -> None:
+    """What the planned unit cannot carry goes to the sibling that still has headroom."""
+    now = dt_util.now()
+    plan = _two_battery_discharge_plan(now)
+    coordinator = FakeCoordinator(
+        plan,
+        plan,
+        {
+            "power_sensor_entity": "sensor.grid_power",
+            "power_sensor_invert": False,
+            "zero_grid_deadband_w": 30,
+            "zero_grid_max_step_w": 0,
+        },
+        batteries=two_battery_config(),
+    )
+    _two_battery_phase_entities(hass)
+    hass.states.async_set("sensor.grid_power", "2500")
+
+    controller = BatteryController(hass, None, coordinator)
+    await controller.async_set_armed(True)
+
+    # 2500 W of import against a 0 W target: Two takes its 2300 W limit, One the rest.
+    assert (
+        float(hass.states.get("input_number.battery_two_setpoint").state)
+        == pytest.approx(-2300.0)
+    )
+    assert float(hass.states.get("input_number.battery_setpoint").state) == pytest.approx(-200.0)
+    assert hass.states.get("input_select.battery_two_mode").state == "discharge"
+    assert controller.last_power_w == pytest.approx(-2500.0)
+
+
+@pytest.mark.asyncio
+async def test_a_battery_limit_is_not_reported_as_a_phase_limit(hass) -> None:
+    """The audit reason names the constraint that actually bit, not the phase guard."""
+    now = dt_util.now()
+    plan = _two_battery_discharge_plan(now)
+    batteries = two_battery_config()
+    batteries[0]["phase"] = 1
+    batteries[1]["phase"] = 3
+    coordinator = FakeCoordinator(
+        plan,
+        plan,
+        grid=_phase_grid(power_sensor_entity="sensor.grid_power"),
+        batteries=batteries,
+    )
+    _two_battery_phase_entities(hass)
+    hass.states.async_set("sensor.grid_power", "2500")
+
+    controller = BatteryController(hass, None, coordinator)
+    await controller.async_set_armed(True)
+
+    # Both phases are far inside the 5750 W ceiling, so only Two's own 2.3 kW limit
+    # and the fleet redistribution shaped this write.
+    reasons = {entry["name"]: entry["reason"] for entry in controller.audit[-1]["batteries"]}
+    assert "phase_limit" not in reasons.values()
+    assert (
+        float(hass.states.get("input_number.battery_two_setpoint").state)
+        == pytest.approx(-2300.0)
+    )
+    assert float(hass.states.get("input_number.battery_setpoint").state) == pytest.approx(-200.0)
