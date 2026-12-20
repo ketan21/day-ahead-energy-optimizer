@@ -3,7 +3,7 @@
 All notable changes to the rebuild are documented here. The legacy add-on changelog
 remains in [`dao/CHANGELOG.md`](dao/CHANGELOG.md) until the M4 cutover.
 
-## Unreleased
+## 2.3.2
 
 ### Fixed
 
