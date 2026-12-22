@@ -3,6 +3,17 @@
 All notable changes to the rebuild are documented here. The legacy add-on changelog
 remains in [`dao/CHANGELOG.md`](dao/CHANGELOG.md) until the M4 cutover.
 
+## 2.3.3
+
+### Fixed
+
+- **The price window is no longer truncated at midnight.** The public EnergyZero endpoint
+  serves one `date=` per request, so asking only for the start's date left the rolling
+  24-hour plan covering just the rest of the local day - four hourly intervals when the
+  solve runs at 20:00, with no error and no repair to show for it. `fetch_prices` now
+  requests every local day the window touches and merges the series. Export prices from
+  every requested day are merged too, instead of only the first payload's.
+
 ## 2.3.2
 
 ### Fixed
