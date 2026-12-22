@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -145,3 +145,45 @@ def test_fixed_export_override_wins_over_market_series() -> None:
     provider = _provider(_payload())
     prices = provider.fetch_prices(START, END, 15, export_price_eur_kwh=0.01)
     assert [point.export_eur_kwh for point in prices] == [0.01, 0.01, 0.01]
+
+
+def _local_day_payload(day: int, price: float) -> dict:
+    """A full CET calendar day of hourly entries, as the public endpoint serves it."""
+    start_local = datetime(2026, 11, day, 0, 0, tzinfo=TZ)
+    entries = []
+    for hour in range(24):
+        slot = start_local + timedelta(hours=hour)
+        entries.append(
+            {
+                "start": slot.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "end": (slot + timedelta(hours=1)).astimezone(UTC).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                ),
+                "price": {"value": f"{price + hour / 100:.2f}"},
+            }
+        )
+    return {"interval": "RESPONSE_INTERVAL_HOUR", "all_in_with_vat": entries}
+
+
+def test_window_crossing_midnight_requests_every_day() -> None:
+    """The endpoint serves one date per call, so a rolling 24h window needs two."""
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        date = request.url.params["date"]
+        requested.append(date)
+        day = int(date.split("-")[0])
+        return httpx.Response(200, json=_local_day_payload(day, 0.20 if day == 15 else 0.30))
+
+    provider = EnergyZeroProvider(client=httpx.Client(transport=httpx.MockTransport(handler)))
+    start = datetime(2026, 11, 15, 20, 0, tzinfo=TZ)
+    prices = provider.fetch_prices(start, start + timedelta(hours=24), 60)
+
+    assert requested == ["15-11-2026", "16-11-2026"]
+    assert len(prices) == 24
+    assert prices[0].start == start
+    assert prices[0].import_eur_kwh == pytest.approx(0.40)  # 0.20 + 20th hour
+    assert prices[4].start == datetime(2026, 11, 16, 0, 0, tzinfo=TZ)
+    assert prices[4].import_eur_kwh == pytest.approx(0.30)
+    assert prices[-1].start == datetime(2026, 11, 16, 19, 0, tzinfo=TZ)
+

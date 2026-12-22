@@ -38,6 +38,29 @@ def _parse_timestamp(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
+def _request_days(start: datetime, end: datetime) -> list[datetime]:
+    """Calendar days (in the caller's timezone) that the window touches.
+
+    The public endpoint serves one date per request and returns that date's
+    midnight-to-midnight series, so a rolling 24-hour window needs two calls
+    whenever it crosses midnight.
+    """
+    days: list[datetime] = []
+    day = start.replace(hour=0, minute=0, second=0, microsecond=0)
+    while day < end:
+        days.append(day)
+        day += timedelta(days=1)
+    return days
+
+
+def _series(payload: dict, keys: tuple[str, ...]) -> list[dict]:
+    for key in keys:
+        candidate = payload.get(key)
+        if isinstance(candidate, list) and candidate:
+            return candidate
+    return []
+
+
 def _parse_price(entry: dict) -> float:
     price = entry.get("price")
     if not isinstance(price, dict):
@@ -86,11 +109,6 @@ class EnergyZeroProvider:
         interval = (
             "INTERVAL_QUARTER" if interval_minutes == 15 else "INTERVAL_HOUR"
         )
-        params = {
-            "date": start.strftime("%d-%m-%Y"),
-            "interval": interval,
-            "energyType": "ENERGY_TYPE_ELECTRICITY",
-        }
         headers = {
             "Accept": "application/json",
             "User-Agent": "daeo-engine/2.0",
@@ -98,44 +116,46 @@ class EnergyZeroProvider:
 
         owned_client = self._client is None
         client = self._client or httpx.Client(timeout=self.timeout)
+        payloads: list[dict] = []
         try:
-            response = client.get(self.base_url, params=params, headers=headers)
-        except httpx.HTTPError as error:
-            raise ProviderError(f"EnergyZero request failed: {error}") from error
+            for day in _request_days(start, end):
+                params = {
+                    "date": day.strftime("%d-%m-%Y"),
+                    "interval": interval,
+                    "energyType": "ENERGY_TYPE_ELECTRICITY",
+                }
+                try:
+                    response = client.get(self.base_url, params=params, headers=headers)
+                except httpx.HTTPError as error:
+                    raise ProviderError(f"EnergyZero request failed: {error}") from error
+
+                if response.status_code != 200:
+                    message = self._error_message(response)
+                    raise ProviderError(
+                        f"EnergyZero returned HTTP {response.status_code}"
+                        f" for {day:%d-%m-%Y}: {message}"
+                    )
+
+                try:
+                    payloads.append(response.json())
+                except ValueError as error:
+                    raise ProviderError("EnergyZero returned invalid JSON") from error
         finally:
             if owned_client:
                 client.close()
 
-        if response.status_code != 200:
-            message = self._error_message(response)
-            raise ProviderError(
-                f"EnergyZero returned HTTP {response.status_code}: {message}"
-            )
-
-        try:
-            payload = response.json()
-        except ValueError as error:
-            raise ProviderError("EnergyZero returned invalid JSON") from error
-
-        import_series = None
-        for key in IMPORT_SERIES_KEYS:
-            candidate = payload.get(key)
-            if isinstance(candidate, list) and candidate:
-                import_series = candidate
-                break
-        if import_series is None:
-            message = payload.get("message") if isinstance(payload, dict) else None
-            raise ProviderError(
-                "EnergyZero did not return a price series"
-                + (f": {message}" if message else "")
-            )
-
+        import_entries: list[dict] = []
         export_by_start: dict[datetime, float] = {}
-        for key in EXPORT_SERIES_KEYS:
-            candidate = payload.get(key)
-            if not isinstance(candidate, list) or not candidate:
-                continue
-            for entry in candidate:
+        for payload in payloads:
+            series = _series(payload, IMPORT_SERIES_KEYS)
+            if not series:
+                message = payload.get("message") if isinstance(payload, dict) else None
+                raise ProviderError(
+                    "EnergyZero did not return a price series"
+                    + (f": {message}" if message else "")
+                )
+            import_entries.extend(series)
+            for entry in _series(payload, EXPORT_SERIES_KEYS):
                 try:
                     entry_start = _parse_timestamp(entry["start"]).astimezone(
                         start.tzinfo
@@ -143,18 +163,18 @@ class EnergyZeroProvider:
                     export_by_start[entry_start] = _parse_price(entry)
                 except (KeyError, TypeError, ValueError):
                     continue
-            if export_by_start:
-                break
 
         points: list[PricePoint] = []
-        for entry in import_series:
+        seen: set[datetime] = set()
+        for entry in import_entries:
             try:
                 entry_start = _parse_timestamp(entry["start"]).astimezone(start.tzinfo)
                 _parse_timestamp(entry["end"])
             except (KeyError, TypeError, ValueError) as error:
                 raise ProviderError("EnergyZero returned an invalid time range") from error
-            if not (start <= entry_start < end):
+            if not (start <= entry_start < end) or entry_start in seen:
                 continue
+            seen.add(entry_start)
             if export_price_eur_kwh is not None:
                 export_price = export_price_eur_kwh
             else:
