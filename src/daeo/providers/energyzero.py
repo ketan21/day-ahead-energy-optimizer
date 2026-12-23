@@ -131,6 +131,14 @@ class EnergyZeroProvider:
 
                 if response.status_code != 200:
                     message = self._error_message(response)
+                    unpublished = (
+                        response.status_code == 404 and "no prices" in message.lower()
+                    )
+                    if unpublished and payloads:
+                        # Day-ahead prices for a later day are not published until the
+                        # afternoon; serve the days that exist rather than failing the
+                        # whole solve and disarming control overnight.
+                        break
                     raise ProviderError(
                         f"EnergyZero returned HTTP {response.status_code}"
                         f" for {day:%d-%m-%Y}: {message}"

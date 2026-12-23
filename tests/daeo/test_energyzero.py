@@ -147,9 +147,9 @@ def test_fixed_export_override_wins_over_market_series() -> None:
     assert [point.export_eur_kwh for point in prices] == [0.01, 0.01, 0.01]
 
 
-def _local_day_payload(day: int, price: float) -> dict:
+def _local_day_payload(day: int, price: float, month: int = 11) -> dict:
     """A full CET calendar day of hourly entries, as the public endpoint serves it."""
-    start_local = datetime(2026, 11, day, 0, 0, tzinfo=TZ)
+    start_local = datetime(2026, month, day, 0, 0, tzinfo=TZ)
     entries = []
     for hour in range(24):
         slot = start_local + timedelta(hours=hour)
@@ -186,4 +186,41 @@ def test_window_crossing_midnight_requests_every_day() -> None:
     assert prices[4].start == datetime(2026, 11, 16, 0, 0, tzinfo=TZ)
     assert prices[4].import_eur_kwh == pytest.approx(0.30)
     assert prices[-1].start == datetime(2026, 11, 16, 19, 0, tzinfo=TZ)
+
+
+def test_unpublished_later_day_returns_the_published_hours() -> None:
+    """Overnight the next day is not published yet: serve today's hours, don't fail."""
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        date = request.url.params["date"]
+        requested.append(date)
+        if date == "23-12-2026":
+            return httpx.Response(200, json=_local_day_payload(23, 0.30, month=12))
+        return httpx.Response(
+            404, json={"code": 5, "message": "no prices found for the given date"}
+        )
+
+    provider = EnergyZeroProvider(client=httpx.Client(transport=httpx.MockTransport(handler)))
+    start = datetime(2026, 12, 23, 2, 0, tzinfo=TZ)
+    prices = provider.fetch_prices(start, start + timedelta(hours=24), 60)
+
+    assert requested == ["23-12-2026", "24-12-2026"]
+    assert prices[0].start == start
+    assert prices[-1].start == datetime(2026, 12, 23, 23, 0, tzinfo=TZ)
+    assert len(prices) == 22
+
+
+def test_first_day_missing_still_fails() -> None:
+    """A missing day for the window's own first date is a real provider failure."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404, json={"code": 5, "message": "no prices found for the given date"}
+        )
+
+    provider = EnergyZeroProvider(client=httpx.Client(transport=httpx.MockTransport(handler)))
+    start = datetime(2026, 12, 23, 2, 0, tzinfo=TZ)
+    with pytest.raises(ProviderError, match="HTTP 404"):
+        provider.fetch_prices(start, start + timedelta(hours=24), 60)
 
