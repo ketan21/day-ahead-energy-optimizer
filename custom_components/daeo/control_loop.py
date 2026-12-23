@@ -48,6 +48,10 @@ _LOGGER = logging.getLogger(__name__)
 
 TICK_INTERVAL = timedelta(seconds=10)
 REFRESH_THROTTLE = timedelta(minutes=5)
+# A plan whose interval still covers now stays usable however old it is: the interval's
+# dispatch is the best instruction on hand, and the SOC guard, battery limits, phase
+# ceiling and P1 correction still shape what gets written. Age only triggers a refresh.
+COVERED_PLAN_MAX_AGE_SECONDS = 10 * 365 * 24 * 3600
 POWER_TOLERANCE_W = 10.0
 
 
@@ -404,26 +408,15 @@ class BatteryController:
             ),
         }
 
-    def _plan_usable(
-        self,
-        plan: dict[str, Any] | None,
-        now: datetime,
-        max_age_minutes: float,
-    ) -> bool:
-        """True while the current plan can still drive the batteries."""
-        if not plan or current_interval(plan, now) is None:
-            return False
-        age = plan_age_seconds(plan, now)
-        if age is None:
-            # It covers now; an unparseable age is not a reason to stop controlling.
-            return True
-        # A plan is legitimately as old as the loop's own refresh cadence: with
-        # interval_minutes=60 nothing re-solves until the plan is an hour old, so a flat
-        # 30-minute limit disarmed on the first failed refresh of a healthy plan. Match
-        # decide_control's own bound instead.
-        minutes = int(plan.get("interval_minutes", 15) or 15)
-        limit = max(max_age_minutes, 2.0 * max(minutes, 1))
-        return age <= limit * 60
+    def _plan_usable(self, plan: dict[str, Any] | None, now: datetime) -> bool:
+        """True while the plan still says what to do at ``now``.
+
+        Age is deliberately not part of this. A plan whose interval still covers
+        ``now`` is the best instruction on hand, and the SOC guard, the battery
+        limits, the phase ceiling and the P1 correction still shape what is written.
+        Only a plan with no interval for now leaves nothing to drive.
+        """
+        return bool(plan) and current_interval(plan, now) is not None
 
     def _plan_soc_mismatch(
         self,
@@ -569,7 +562,7 @@ class BatteryController:
             data = self.coordinator.data
             plan = data.plan if data else None
             if not refreshed:
-                if self._plan_usable(plan, now, settings["max_plan_age_minutes"]):
+                if self._plan_usable(plan, now):
                     # The refresh failed but the plan we already have still covers
                     # now: keep driving the batteries instead of disarming.
                     self._last_refresh = now - REFRESH_THROTTLE + timedelta(
@@ -603,7 +596,11 @@ class BatteryController:
             armed=self._armed,
             last_interval_start=self._last_interval_start,
             last_power_w=self._last_plan_power_w,
-            max_age_seconds=max(2 * minutes * 60, 1800),
+            max_age_seconds=(
+                COVERED_PLAN_MAX_AGE_SECONDS
+                if current_interval(plan, now) is not None
+                else max(2 * minutes * 60, 1800)
+            ),
         )
 
         interval = current_interval(plan, now)

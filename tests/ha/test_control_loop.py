@@ -407,6 +407,34 @@ async def test_refresh_failure_keeps_driving_the_current_plan(hass) -> None:
 
 
 @pytest.mark.asyncio
+async def test_refresh_failure_on_an_aged_plan_keeps_driving(hass) -> None:
+    """An old plan that still covers now keeps control armed; age alone never disarms."""
+    now = dt_util.now()
+    plan = plan_payload(27.0, now=now)
+    plan["created_at"] = (now - timedelta(hours=3)).isoformat()
+    interval = plan["intervals"][0]
+    interval["start"] = (now - timedelta(hours=2)).isoformat()
+    interval["end"] = (now + timedelta(hours=2)).isoformat()
+    coordinator = FakeCoordinator(plan, plan)
+    coordinator.api.fail_with = RuntimeError(
+        'Engine returned HTTP 502: {"error":{"code":"provider_error"}}'
+    )
+    _prepare_entities(hass)
+
+    controller = BatteryController(hass, None, coordinator)
+    await controller.async_set_armed(True)
+
+    assert controller.armed is True
+    assert controller.status == "applied"
+    assert float(hass.states.get("input_number.battery_setpoint").state) == pytest.approx(
+        -572.0
+    )
+    issues = ir.async_get(hass).issues
+    assert (DOMAIN, "control_disarmed") not in issues
+    assert (DOMAIN, "refresh_failed") in issues
+
+
+@pytest.mark.asyncio
 async def test_refresh_failure_without_a_usable_plan_disarms(hass) -> None:
     """With no plan covering the current interval, control still fails safe."""
     now = dt_util.now()
