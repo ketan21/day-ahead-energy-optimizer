@@ -3,6 +3,23 @@
 All notable changes to the rebuild are documented here. The legacy add-on changelog
 remains in [`dao/CHANGELOG.md`](dao/CHANGELOG.md) until the M4 cutover.
 
+## 2.3.4
+
+### Fixed
+
+- **The night's price fetch no longer fails on an unpublished day.** Day-ahead prices for
+  the next day appear in the afternoon, so a 24-hour window solved between midnight and
+  then always reaches into an unpublished date; its 404 raised, the engine answered 502
+  `provider_error` and the hourly re-solve failed. The fetch now stops at the last
+  published day, plans every published hour and picks the rest up on a later refresh. A
+  missing first day is still a provider error.
+- **A failed refresh no longer disarms while the plan still covers now.** Age alone
+  disarmed control once the plan passed the age limit, even though its interval still
+  said what to do this hour. Now age only triggers a refresh: a plan with an interval
+  covering the present keeps driving, with the SOC guard, battery limits, phase ceiling
+  and P1 correction still shaping the write. With no interval for now it still fails
+  safe.
+
 ## 2.3.3
 
 ### Fixed

@@ -7,7 +7,7 @@ from datetime import timedelta
 DOMAIN = "daeo"
 NAME = "Day Ahead Energy Optimizer"
 MANUFACTURER = "DAEO"
-VERSION = "2.3.3"
+VERSION = "2.3.4"
 
 CONF_URL = "url"
 CONF_TOKEN = "token"
